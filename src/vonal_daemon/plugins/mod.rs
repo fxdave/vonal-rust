@@ -1,4 +1,4 @@
-use std::error::Error;
+use std::{collections::HashMap, error::Error};
 
 use egui::{Context, Ui};
 
@@ -31,6 +31,9 @@ pub struct PluginContext<'a> {
     flow: PluginFlowControl,
     pub egui_ctx: &'a Context,
     disable_cursor: bool,
+    placeholder: Option<String>,
+    mask_query: bool,
+    move_cursor_to_end: bool,
     error: Option<String>,
 }
 
@@ -46,6 +49,9 @@ impl<'a> PluginContext<'a> {
             query,
             egui_ctx,
             disable_cursor: false,
+            placeholder: None,
+            mask_query: false,
+            move_cursor_to_end: false,
             error: Default::default(),
         }
     }
@@ -55,6 +61,21 @@ impl<'a> PluginContext<'a> {
     #[allow(dead_code)]
     pub fn disable_cursor(&mut self) {
         self.disable_cursor = true;
+    }
+    /// Shown in the empty search bar instead of the configured placeholder
+    #[allow(dead_code)]
+    pub fn set_placeholder(&mut self, placeholder: String) {
+        self.placeholder = Some(placeholder);
+    }
+    /// Hides the typed text, e.g. for passwords
+    #[allow(dead_code)]
+    pub fn mask_query(&mut self) {
+        self.mask_query = true;
+    }
+    /// After the query is changed by the plugin
+    #[allow(dead_code)]
+    pub fn move_cursor_to_end(&mut self) {
+        self.move_cursor_to_end = true;
     }
     pub fn set_error(&mut self, message: String) {
         self.error = Some(message);
@@ -92,6 +113,47 @@ pub trait Plugin {
     }
     fn search(&mut self, ui: &mut Ui, ctx: &mut PluginContext<'_>);
     fn before_search(&mut self, _ctx: &mut PluginContext<'_>) {}
+    /// While it's true, only this plugin runs, also with an empty query
+    fn is_modal(&self) -> bool {
+        false
+    }
+}
+
+/// The plugins vonal is compiled with, in the default order
+const COMPILED_PLUGINS: &[&str] = &[
+    #[cfg(feature = "math_plugin")]
+    "math_plugin",
+    #[cfg(feature = "pass_plugin")]
+    "pass_plugin",
+    #[cfg(feature = "launcher_plugin")]
+    "launcher_plugin",
+];
+
+/// The plugin named `name` in `plugins` of the config
+fn new_plugin(name: &str) -> Result<Box<dyn Plugin>, ConfigError> {
+    Ok(match name {
+        #[cfg(feature = "math_plugin")]
+        "math_plugin" => Box::new(math::Math::new()),
+        #[cfg(feature = "pass_plugin")]
+        "pass_plugin" => Box::new(pass::Pass::new()),
+        #[cfg(feature = "launcher_plugin")]
+        "launcher_plugin" => Box::new(launcher::Launcher::new()),
+        // a WebAssembly plugin in a config directory
+        #[cfg(feature = "plugin_host")]
+        name if plugin_host::exists(name) => Box::new(plugin_host::WasmPlugin::new(name)),
+        name => {
+            let message = format!(
+                "The plugin \"{name}\" in plugins is unknown. vonal is compiled with: {}.",
+                COMPILED_PLUGINS.join(", ")
+            );
+            #[cfg(feature = "plugin_host")]
+            let message = format!("{message} {}", plugin_host::describe_available());
+            return Err(ConfigError::BadEntryError {
+                name: "plugins",
+                message: Some(message),
+            });
+        }
+    })
 }
 
 #[derive(Default)]
@@ -100,6 +162,8 @@ pub struct PluginManager {
     config_plugins: Vec<String>,
     /// the nth plugin returned PluginFlowControl::break during search
     flow_broke_at: usize,
+    /// a plugin was modal in the last frame
+    was_modal: bool,
 }
 impl PluginManager {
     pub fn new() -> Self {
@@ -107,42 +171,29 @@ impl PluginManager {
     }
 
     pub fn configure(&mut self, mut builder: ConfigBuilder) -> Result<ConfigBuilder, ConfigError> {
-        let plugins: Vec<String> = builder.get_or_create(
+        let plugins = builder.get_or_create(
             "plugins",
-            vec![
-                #[cfg(feature = "math_plugin")]
-                "math_plugin".to_string(),
-                #[cfg(feature = "pass_plugin")]
-                "pass_plugin".to_string(),
-                #[cfg(feature = "plugin_host")]
-                "plugin_host".to_string(),
-                #[cfg(feature = "launcher_plugin")]
-                "launcher_plugin".to_string(),
-            ],
+            COMPILED_PLUGINS
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>(),
         )?;
 
         if self.config_plugins != plugins {
-            self.plugins = Vec::new();
-
-            for plugin in &plugins {
-                match plugin.as_str() {
-                    #[cfg(feature = "math_plugin")]
-                    "math_plugin" => self.plugins.push(Box::new(math::Math::new())),
-                    #[cfg(feature = "pass_plugin")]
-                    "pass_plugin" => self.plugins.push(Box::new(pass::Pass::new())),
-                    #[cfg(feature = "plugin_host")]
-                    "plugin_host" => self.plugins.push(Box::new(plugin_host::PluginHost::new())),
-                    #[cfg(feature = "launcher_plugin")]
-                    "launcher_plugin" => self.plugins.push(Box::new(launcher::Launcher::new())),
-                    plugin_name => return Err(ConfigError::BadEntryError {
-                        name: "plugins",
-                        message: Some(format!(
-                            "The specified plugin named \"{plugin_name}\" is unknown or vonal is not compiled with it."
-                        )),
-                    })
-                }
+            // the plugins which stay are kept as they are, e.g. a WebAssembly
+            // plugin isn't loaded again and keeps its state
+            let mut old: HashMap<String, Box<dyn Plugin>> = self
+                .config_plugins
+                .drain(..)
+                .zip(self.plugins.drain(..))
+                .collect();
+            for name in &plugins {
+                let plugin = match old.remove(name) {
+                    Some(plugin) => plugin,
+                    None => new_plugin(name)?,
+                };
+                self.plugins.push(plugin);
             }
-
             self.config_plugins = plugins;
         }
 
@@ -153,10 +204,30 @@ impl PluginManager {
         Ok(builder)
     }
 
+    /// The plugin which runs alone now
+    fn modal_plugin(&mut self) -> Option<&mut Box<dyn Plugin>> {
+        self.plugins.iter_mut().find(|plugin| plugin.is_modal())
+    }
+
+    /// The list of a modal plugin isn't left behind for the others, and the other way around
+    fn update_modal(&mut self, egui_ctx: &Context) {
+        let is_modal = self.modal_plugin().is_some();
+        if is_modal != self.was_modal {
+            self.was_modal = is_modal;
+            ListState::clear(egui_ctx);
+        }
+    }
+
     pub fn search(&mut self, ui: &mut Ui, ctx: &mut PluginContext<'_>) -> PostOperation {
         ui.horizontal_top(|ui| {
             ui.add_space(15.);
             ui.vertical(|ui| {
+                if let Some(plugin) = self.modal_plugin() {
+                    plugin.search(ui, ctx);
+                    ui.add_space(10.);
+                    return;
+                }
+
                 // don't search when there's nothing to search
                 if ctx.query.is_empty() {
                     return;
@@ -184,15 +255,23 @@ impl PluginManager {
     }
 
     pub fn before_search(&mut self, ctx: &mut PluginContext<'_>) -> Preparation {
-        for plugin in &mut self.plugins {
+        self.update_modal(ctx.egui_ctx);
+        if let Some(plugin) = self.modal_plugin() {
             plugin.before_search(ctx);
-            if let PluginFlowControl::Break = ctx.flow {
-                break;
+        } else {
+            for plugin in &mut self.plugins {
+                plugin.before_search(ctx);
+                if let PluginFlowControl::Break = ctx.flow {
+                    break;
+                }
             }
         }
 
         Preparation {
             disable_cursor: ctx.disable_cursor,
+            placeholder: ctx.placeholder.take(),
+            mask_query: ctx.mask_query,
+            move_cursor_to_end: ctx.move_cursor_to_end,
         }
     }
 }
@@ -201,6 +280,12 @@ pub struct Preparation {
     /// if you move the focus by arrow keys, you have to hide the cursor.
     /// otherwise the cursor will be jumping
     pub disable_cursor: bool,
+    /// shown in the empty search bar
+    pub placeholder: Option<String>,
+    /// hide the typed text
+    pub mask_query: bool,
+    /// the query was changed by a plugin
+    pub move_cursor_to_end: bool,
 }
 pub struct PostOperation {
     pub error: Option<String>,

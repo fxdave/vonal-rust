@@ -14,7 +14,7 @@ pub fn get_config_file_path() -> PathBuf {
     home.join(config_file)
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct ConfigBuilder {
     config: Table,
 }
@@ -57,12 +57,6 @@ impl ConfigBuilder {
     /// Reads an entry without creating it, e.g. to migrate an old entry.
     pub fn get<T: FromConfig>(&self, name: &str) -> Option<T> {
         self.config.get(name).and_then(T::from_config)
-    }
-
-    #[cfg_attr(not(feature = "plugin_host"), allow(dead_code))]
-    /// All entries of this level, e.g. of a group
-    pub fn entries(&self) -> &Table {
-        &self.config
     }
 
     pub fn set<T: ToConfig>(&mut self, name: &str, value: T) {

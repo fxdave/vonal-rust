@@ -9,7 +9,7 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 
 use crate::{
     config::{ConfigBuilder, ConfigError, Dimension},
-    plugins::{PluginContext, PluginManager},
+    plugins::{PluginContext, PluginManager, Preparation},
     theme::list::ListState,
     windowing::MonitorError,
     GlutinWindowContext,
@@ -156,7 +156,7 @@ impl App {
             } else if let Some(error) = self.error.as_ref() {
                 self.render_error_screen(ui, error);
             } else {
-                self.render_search_screen(ctx, ui, gl_window, preparation.disable_cursor);
+                self.render_search_screen(ctx, ui, gl_window, &preparation);
             }
 
             if let Some(monitor) = focused_monitor.as_ref() {
@@ -258,11 +258,11 @@ impl App {
         ctx: &egui::Context,
         ui: &mut egui::Ui,
         gl_window: &GlutinWindowContext,
-        disable_cursor: bool,
+        preparation: &Preparation,
     ) {
         ui.horizontal_top(|ui| {
             self.render_mode_indicator_icon(ui);
-            self.render_search_bar(ui, disable_cursor);
+            self.render_search_bar(ui, preparation);
         });
         // Let plugins render their results
         let post_operation = self
@@ -285,8 +285,15 @@ impl App {
         ui.add_space(15.);
     }
 
-    fn render_search_bar(&mut self, ui: &mut egui::Ui, disable_cursor: bool) {
-        let disable_cursor = disable_cursor || ListState::get_disable_cursor(ui.ctx());
+    fn render_search_bar(&mut self, ui: &mut egui::Ui, preparation: &Preparation) {
+        let disable_cursor = preparation.disable_cursor || ListState::get_disable_cursor(ui.ctx());
+        if preparation.move_cursor_to_end {
+            self.reset_search_input_cursor = true;
+        }
+        let placeholder = preparation
+            .placeholder
+            .as_ref()
+            .unwrap_or(&self.config.placeholder);
         let TextEditOutput {
             mut state,
             response,
@@ -295,7 +302,8 @@ impl App {
             .interactive(!disable_cursor)
             .id(Id::new(SEARCH_INPUT_ID))
             .frame(false)
-            .hint_text(&self.config.placeholder)
+            .hint_text(placeholder)
+            .password(preparation.mask_query)
             .font(FontSelection::FontId(FontId::proportional(20.)))
             .margin(vec2(0., 15.))
             .desired_width(f32::INFINITY)
@@ -311,9 +319,12 @@ impl App {
             self.reset_search_input_cursor = false;
         }
 
-        ui.memory_mut(|memory| {
-            memory.request_focus(Id::new(SEARCH_INPUT_ID));
-        })
+        // unless a plugin's text field has it
+        if !crate::theme::is_focus_kept(ui.ctx()) {
+            ui.memory_mut(|memory| {
+                memory.request_focus(Id::new(SEARCH_INPUT_ID));
+            })
+        }
     }
 
     fn render_mode_indicator_icon(&mut self, ui: &mut egui::Ui) {

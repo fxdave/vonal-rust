@@ -75,21 +75,22 @@ A configurable password manager plugin. It works with every password managers, h
 
 ## plugin_host
 
-Runs plugins written in any language (bash, python, ...). They are programs that talk with vonal
-in JSON lines over stdin and stdout: they get the query, answer with rows and actions, and can
-set the query, copy, run programs, show messages and have their own config.
+Plugins from anyone, in any language which builds a WebAssembly component (Rust, JavaScript or
+TypeScript, Python, Go, ...). The interface is typed, in [wit/vonal.wit](./wit/vonal.wit): plugins
+build their UI with vonal's own rows, buttons and setting controls, a text field, images and a
+canvas to draw on, and they run in a sandbox.
 
-  - install a plugin: put an executable into `~/.config/vonal/plugins/`, e.g.
-    `cp examples/plugins/todo.py ~/.config/vonal/plugins/`, then `vonalc restart`
-  - or list it in the config: `plugins = [{ name = "notes", command = ["python3", "/path/notes.py"] }]`
-    under `[plugin_host]`
-  - a plugin's settings, with its `prefix`, are under `[plugin_host.settings.<name>]`
-  - examples:
-    - [`bookmarks.sh`](./examples/plugins/bookmarks.sh) (bash + jq): `bm rust` opens or copies a bookmark
-    - [`todo.py`](./examples/plugins/todo.py) (python): `todo buy milk` adds a todo, `todo` lists them
-  - write your own: [docs/plugin-protocol.md](./docs/plugin-protocol.md)
-  - it's in the default `plugins` list before `launcher_plugin`. An existing config has to get
-    `"plugin_host"` in its `plugins` list.
+  - install: put `<name>.wasm` into `~/.config/vonal/plugins/` (or `$XDG_CONFIG_HOME/vonal/plugins/`,
+    or a directory of `$XDG_CONFIG_DIRS`, like `/etc/xdg/vonal/plugins/`)
+  - enable: add its name to `plugins` in the config, where it should be in the order, e.g.
+    `plugins = ["plot", "math_plugin", "pass_plugin", "launcher_plugin"]`. Plugins which aren't
+    listed don't run.
+  - its settings are in the section of its name, e.g. `[plot]`
+  - it can only reach its own data directory. What else it may do is up to you, in
+    `[plugin_host.<name>]`: `spawn` (programs it may run), `network`, `read_dirs`, `write_dirs`
+  - examples: [`plot`](./examples/plugins/plot-rust) (Rust): `plot sin(x) * x` draws the function,
+    which can be moved and zoomed
+  - write your own: [docs/plugins.md](./docs/plugins.md)
 
 Warning: On update you have to manually enable new plugins.
 
