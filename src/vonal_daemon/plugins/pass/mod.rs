@@ -40,8 +40,8 @@ enum Secret {
     Otp,
 }
 
-/// The default of the deprecated `command_type_password`, which is in every config file
-/// that was saved by an older version. Only a customized value is used.
+/// The default of the removed `command_type_password`, which an older version saved to every
+/// config file. See `migrate_config`.
 const LEGACY_DEFAULT_TYPE_PASSWORD_COMMAND: &str = r#"pass show {name} \
 | { IFS= read -r pass; printf %s "$pass"; } \
 | xdotool type --clearmodifiers --file -"#;
@@ -60,7 +60,6 @@ pub struct Pass {
     config_command_list_passwords: String,
     config_command_copy_password: String,
     config_command_show_password: String,
-    config_command_legacy_type_password: Option<String>,
     config_command_copy_otp: String,
     config_command_show_otp: String,
     config_command_generate_password: String,
@@ -128,22 +127,6 @@ impl Pass {
     }
 
     fn type_secret(&self, secret: Secret, name: &str, is_wayland: bool) {
-        if let (Secret::Password, Some(legacy)) = (secret, &self.config_command_legacy_type_password)
-        {
-            let mut command = self.create_command(legacy, name);
-            thread::spawn(move || {
-                thread::sleep(TYPE_PASSWORD_DELAY);
-                let result = command
-                    .output()
-                    .map_err(Into::into)
-                    .and_then(|output| check_output(&output));
-                if let Err(error) = result {
-                    notify(&error.to_string());
-                }
-            });
-            return;
-        }
-
         let mut command = self.create_command(self.show_command(secret), name);
         thread::spawn(move || {
             if let Err(error) = type_first_line(&mut command, is_wayland) {
@@ -425,6 +408,7 @@ impl Plugin for Pass {
 
     fn configure(&mut self, mut builder: ConfigBuilder) -> Result<ConfigBuilder, ConfigError> {
         builder.group("pass_plugin", |builder| {
+            migrate_config(builder);
             self.config_prefix = builder.get_or_create("prefix", DEFAULT_PREFIX.into())?;
             self.config_list_length =
                 builder.get_or_create("config_list_length", DEFAULT_LIST_LENGTH)?;
@@ -444,9 +428,6 @@ impl Plugin for Pass {
                 builder.get_or_create("command_copy_otp", DEFAULT_COPY_OTP_COMMAND.into())?;
             self.config_command_show_otp =
                 builder.get_or_create("command_show_otp", DEFAULT_SHOW_OTP_COMMAND.into())?;
-            self.config_command_legacy_type_password = builder
-                .get::<String>("command_type_password")
-                .filter(|command| !is_legacy_default_type_command(command));
             self.config_command_generate_password = builder.get_or_create(
                 "command_generate_password",
                 DEFAULT_GENERATE_PASSWORD_COMMAND.trim_start().into(),
@@ -530,12 +511,7 @@ fn type_first_line(show: &mut Command, is_wayland: bool) -> Result<(), Box<dyn E
 }
 
 /// The name is passed as an environment variable, so it can't inject shell code.
-/// Old configs with `{name}` are still supported, also when they quoted it.
 fn create_command(command: &str, name: &str) -> Command {
-    let command = command
-        .replace("'{name}'", "{name}")
-        .replace("\"{name}\"", "{name}")
-        .replace("{name}", r#""$PASSWORD_NAME""#);
     let mut process = Command::new("bash");
     process.arg("-c").arg(command).env("PASSWORD_NAME", name);
     process
@@ -558,7 +534,47 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn is_legacy_default_type_command(command: &str) -> bool {
+/// Updates a config written by an older version, which is saved afterwards.
+fn migrate_config(builder: &mut ConfigBuilder) {
+    // The name used to be pasted into the commands as `{name}`, which could inject shell code
+    for key in [
+        "command_copy_password",
+        "command_generate_password",
+        "command_manual_add_password_from_stdin",
+        "command_delete_password",
+    ] {
+        if let Some(command) = builder.get::<String>(key) {
+            let migrated = migrate_name_placeholder(&command);
+            if migrated != command {
+                builder.set(key, migrated);
+            }
+        }
+    }
+
+    // Typing is built in now, and reads the secret with `command_show_password`
+    if let Some(command) = builder.remove::<String>("command_type_password") {
+        if !is_old_default_type_command(&command) {
+            // a customized command is kept, so it isn't lost
+            builder.set(
+                "deprecated_command_type_password",
+                migrate_name_placeholder(&command),
+            );
+            eprintln!(
+                "pass plugin: command_type_password isn't used anymore, it's kept as \
+                 deprecated_command_type_password. Typing uses command_show_password."
+            );
+        }
+    }
+}
+
+fn migrate_name_placeholder(command: &str) -> String {
+    command
+        .replace("'{name}'", "{name}")
+        .replace("\"{name}\"", "{name}")
+        .replace("{name}", r#""$PASSWORD_NAME""#)
+}
+
+fn is_old_default_type_command(command: &str) -> bool {
     let normalize = |command: &str| command.split_whitespace().collect::<Vec<_>>().join(" ");
     normalize(command) == normalize(LEGACY_DEFAULT_TYPE_PASSWORD_COMMAND)
 }
@@ -635,21 +651,54 @@ mod tests {
     fn name_cannot_inject_shell_code() {
         let name = "x;echo injected";
         assert_eq!(run_name_command(r#""$PASSWORD_NAME""#, name), "x;echo injected\n");
-        assert_eq!(run_name_command("{name}", name), "x;echo injected\n");
+        let migrated = migrate_name_placeholder("{name}");
+        assert_eq!(run_name_command(&migrated, name), "x;echo injected\n");
     }
 
     #[test]
-    fn old_quoted_name_placeholders_still_work() {
+    fn quoted_name_placeholders_are_migrated() {
         let name = "my mail";
-        assert_eq!(run_name_command("'{name}'", name), "my mail\n");
-        assert_eq!(run_name_command("\"{name}\"", name), "my mail\n");
+        for old in ["{name}", "'{name}'", "\"{name}\""] {
+            let migrated = migrate_name_placeholder(old);
+            assert_eq!(migrated, r#""$PASSWORD_NAME""#);
+            assert_eq!(run_name_command(&migrated, name), "my mail\n");
+        }
     }
 
     #[test]
-    fn only_a_customized_legacy_type_command_is_used() {
+    fn old_config_is_migrated() {
+        let mut builder = ConfigBuilder::default();
+        builder.set("command_copy_password", "pass show -c {name}".to_string());
+        builder.set("command_list_password", "ls {name}".to_string());
         // as an old version saved it to the config file
-        let saved = "pass show {name} \\\n| { IFS= read -r pass; printf %s \"$pass\"; } \\\n| xdotool type --clearmodifiers --file -\n";
-        assert!(is_legacy_default_type_command(saved));
-        assert!(!is_legacy_default_type_command("pass show {name} | head -1 | ydotool type --file -"));
+        builder.set(
+            "command_type_password",
+            "pass show {name} \\\n| { IFS= read -r pass; printf %s \"$pass\"; } \\\n| xdotool type --clearmodifiers --file -\n".to_string(),
+        );
+
+        migrate_config(&mut builder);
+
+        assert_eq!(
+            builder.get::<String>("command_copy_password").as_deref(),
+            Some(r#"pass show -c "$PASSWORD_NAME""#)
+        );
+        // it doesn't get a name, so it's left alone
+        assert_eq!(builder.get::<String>("command_list_password").as_deref(), Some("ls {name}"));
+        assert_eq!(builder.get::<String>("command_type_password"), None);
+        assert_eq!(builder.get::<String>("deprecated_command_type_password"), None);
+    }
+
+    #[test]
+    fn a_customized_type_command_is_kept() {
+        let mut builder = ConfigBuilder::default();
+        builder.set("command_type_password", "pass show {name} | ydotool type --file -".to_string());
+
+        migrate_config(&mut builder);
+
+        assert_eq!(builder.get::<String>("command_type_password"), None);
+        assert_eq!(
+            builder.get::<String>("deprecated_command_type_password").as_deref(),
+            Some(r#"pass show "$PASSWORD_NAME" | ydotool type --file -"#)
+        );
     }
 }
