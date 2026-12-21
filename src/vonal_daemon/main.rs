@@ -25,6 +25,10 @@ mod theme;
 mod utils;
 mod windowing;
 
+/// Upper bound on the repaint rate (~60 fps), applied because the swap
+/// interval is `DontWait` and no longer paces the loop itself.
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
 fn main() {
     let mut app = app::App::new();
 
@@ -306,8 +310,15 @@ fn redraw(
         return ControlFlow::Poll;
     }
     let control_flow = if repaint_after.is_zero() {
-        gl_window.window().request_redraw();
-        ControlFlow::Poll
+        // `swap_buffers` no longer blocks on vsync, so continuous repaints have
+        // to be paced here; otherwise this loop spins as fast as the GPU allows
+        // and starves `vonalc` command dispatch all over again.
+        // No `request_redraw` here: a pending redraw is delivered without waiting,
+        // so the next frame is requested on `ResumeTimeReached` instead.
+        match Instant::now().checked_add(FRAME_INTERVAL) {
+            Some(instant) => ControlFlow::WaitUntil(instant),
+            None => ControlFlow::Poll,
+        }
     } else if let Some(instant) = Instant::now().checked_add(repaint_after) {
         ControlFlow::WaitUntil(instant)
     } else {
@@ -323,7 +334,9 @@ fn redraw(
     // draw things behind egui here
     egui_glow.paint(gl_window.window());
     // draw things on top of egui here
-    gl_window.swap_buffers().unwrap();
+    if let Err(error) = gl_window.swap_buffers() {
+        eprintln!("Failed to present a frame: {error}");
+    }
 
     control_flow
 }
