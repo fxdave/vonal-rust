@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use egui_glow::glow;
 use glutin::config::ConfigTemplateBuilder;
@@ -13,9 +14,9 @@ use raw_window_handle::{
 };
 use winit::dpi::PhysicalSize;
 use winit::event_loop::{EventLoop, EventLoopWindowTarget};
+use winit::monitor::MonitorHandle;
 use winit::platform::wayland::WindowBuilderExtWayland;
 use winit::window::WindowBuilder;
-
 
 pub fn create_display<TUserEvent>(
     event_loop: &EventLoop<TUserEvent>,
@@ -80,6 +81,15 @@ pub fn create_display<TUserEvent>(
     (gl_window, gl)
 }
 
+/// How long the compositor has to tell the monitor of a shown window
+const WAYLAND_MONITOR_TIMEOUT: Duration = Duration::from_secs(1);
+
+pub enum MonitorError {
+    /// On Wayland the monitor is only known once the compositor has shown the window
+    NotKnownYet,
+    Failed(String),
+}
+
 pub struct GlutinWindowContext {
     pub window: winit::window::Window,
     pub gl_context: glutin::context::PossiblyCurrentContext,
@@ -88,7 +98,8 @@ pub struct GlutinWindowContext {
     gl_config: glutin::config::Config,
     window_builder: WindowBuilder,
     is_visible: Cell<bool>,
-    is_presented: Cell<bool>,
+    /// When the current window was first drawn
+    presented_at: Cell<Option<Instant>>,
     requested_size: Cell<PhysicalSize<u32>>,
     is_resized: Cell<bool>,
 }
@@ -147,7 +158,7 @@ impl GlutinWindowContext {
             gl_config: config,
             window_builder,
             is_visible: Cell::new(false),
-            is_presented: Cell::new(false),
+            presented_at: Cell::new(None),
             requested_size: Cell::new(PhysicalSize::default()),
             is_resized: Cell::new(false),
         }
@@ -165,26 +176,49 @@ impl GlutinWindowContext {
         );
     }
 
+    /// Called at the start of every frame, before the layout sets the size with `set_size`.
+    pub fn reset_size(&self) {
+        // On X11 the surface is shrunk every frame and the size is set again, which keeps
+        // the window manager (e.g. bspwm) placing and sizing it right. Wayland flickers with
+        // that, because every size change is a new buffer the compositor shows.
+        if !self.is_wayland() {
+            self.resize(PhysicalSize {
+                width: 10,
+                height: 10,
+            });
+        }
+    }
+
     pub fn set_size(&self, size: PhysicalSize<u32>) {
-        if self.requested_size.get() == size {
-            return;
+        if self.is_wayland() {
+            if self.requested_size.get() == size {
+                return;
+            }
+            self.requested_size.set(size);
+            self.is_resized.set(true);
         }
 
-        self.requested_size.set(size);
-        self.is_resized.set(true);
         self.resize(size);
         self.window.set_inner_size(size);
         self.window.set_max_inner_size(Some(size));
     }
 
-    /// Returns whether the size has changed since the last call
+    /// Returns whether the size has changed since the last call, only on Wayland
     pub fn take_is_resized(&self) -> bool {
         self.is_resized.replace(false)
     }
 
     pub fn swap_buffers(&self) -> glutin::error::Result<()> {
-        self.is_presented.set(true);
+        if self.presented_at.get().is_none() {
+            self.presented_at.set(Some(Instant::now()));
+        }
         self.gl_surface.swap_buffers(&self.gl_context)
+    }
+
+    /// On Wayland drawing a hidden window would show it, on X11 it's drawn while hidden too,
+    /// so it has the right size and content when it's shown.
+    pub fn can_draw(&self) -> bool {
+        self.is_visible() || !self.is_wayland()
     }
 
     pub fn is_wayland(&self) -> bool {
@@ -214,7 +248,7 @@ impl GlutinWindowContext {
         &mut self,
         event_loop: &EventLoopWindowTarget<TUserEvent>,
     ) {
-        if !self.is_wayland() || self.is_visible.get() || !self.is_presented.get() {
+        if !self.is_wayland() || self.is_visible.get() || self.presented_at.get().is_none() {
             return;
         }
 
@@ -233,39 +267,55 @@ impl GlutinWindowContext {
         // the old surface has to be dropped before its window
         drop(std::mem::replace(&mut self.gl_surface, gl_surface));
         self.window = window;
-        self.is_presented.set(false);
+        self.presented_at.set(None);
         self.requested_size.set(PhysicalSize::default());
     }
 
-    /// On Wayland a window only learns its monitor once the compositor has shown it,
-    /// so until then the layout is made for a guessed monitor.
-    pub fn is_monitor_guessed(&self) -> bool {
-        self.is_wayland() && self.window.current_monitor().is_none()
-    }
-
-    pub fn get_focused_monitor(&self) -> Option<winit::monitor::MonitorHandle> {
+    pub fn get_focused_monitor(&self) -> Result<MonitorHandle, MonitorError> {
         if self.is_wayland() {
-            // Wayland doesn't expose the global pointer position
-            return self
-                .window
-                .current_monitor()
-                .or_else(|| self.window.available_monitors().next());
+            return self.get_wayland_monitor();
         }
 
-        let Some(pointer) = self.query_pointer() else {
-            return self.window.current_monitor();
-        };
-        let mut monitors = self.window.available_monitors().filter(|monitor| {
-            let position = monitor.position();
-            let size = monitor.size();
+        let (x, y) = self.query_pointer().ok_or_else(|| {
+            MonitorError::Failed("Couldn't get the pointer position from X11.".into())
+        })?;
+        self.window
+            .available_monitors()
+            .find(|monitor| {
+                let position = monitor.position();
+                let size = monitor.size();
 
-            let x_ok = position.x <= pointer.0 && pointer.0 < (position.x + size.width as i32);
-            let y_ok = position.y <= pointer.1 && pointer.1 < (position.y + size.height as i32);
+                let x_ok = position.x <= x && x < (position.x + size.width as i32);
+                let y_ok = position.y <= y && y < (position.y + size.height as i32);
 
-            x_ok && y_ok
-        });
+                x_ok && y_ok
+            })
+            .ok_or_else(|| {
+                MonitorError::Failed(format!("No monitor is under the pointer at {x}, {y}."))
+            })
+    }
 
-        monitors.next()
+    /// Wayland doesn't expose the global pointer position, but the compositor tells
+    /// which monitor the window is on, once it has shown the window.
+    fn get_wayland_monitor(&self) -> Result<MonitorHandle, MonitorError> {
+        if let Some(monitor) = self.window.current_monitor() {
+            return Ok(monitor);
+        }
+
+        // with one monitor it can't be anywhere else
+        let mut monitors = self.window.available_monitors();
+        if let (Some(monitor), None) = (monitors.next(), monitors.next()) {
+            return Ok(monitor);
+        }
+
+        match self.presented_at.get() {
+            Some(presented_at) if presented_at.elapsed() > WAYLAND_MONITOR_TIMEOUT => {
+                Err(MonitorError::Failed(
+                    "The compositor didn't tell which monitor the window is on.".into(),
+                ))
+            }
+            _ => Err(MonitorError::NotKnownYet),
+        }
     }
 
     /// The pointer position on the root window, or `None` when it can't be queried.

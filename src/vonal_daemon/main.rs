@@ -138,7 +138,7 @@ fn handle_platform_event(
 
     match event {
         Event::RedrawRequested(_) => {
-            *control_flow = if gl_window.is_visible() {
+            *control_flow = if gl_window.can_draw() {
                 redraw(app, egui_glow, gl_window, gl)
             } else {
                 ControlFlow::Wait
@@ -240,10 +240,10 @@ fn hide_window(gl_window: &GlutinWindowContext) {
 
 fn show_window(gl_window: &GlutinWindowContext, show: bool) {
     gl_window.set_visible(show);
-    let monitor = gl_window
-        .get_focused_monitor()
-        .expect("pointer is not on the monitor");
-    gl_window.window().set_outer_position(monitor.position());
+    // when the monitor isn't found, the window shows the error itself
+    if let Ok(monitor) = gl_window.get_focused_monitor() {
+        gl_window.window().set_outer_position(monitor.position());
+    }
 }
 
 fn redraw(

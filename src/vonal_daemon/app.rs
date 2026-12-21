@@ -11,8 +11,12 @@ use crate::{
     config::{ConfigBuilder, ConfigError, Dimension},
     plugins::{PluginContext, PluginManager},
     theme::list::ListState,
+    windowing::MonitorError,
     GlutinWindowContext,
 };
+
+/// The width of the window when it only shows that the monitor wasn't found
+const MONITOR_ERROR_WINDOW_WIDTH: u32 = 800;
 
 #[derive(Default)]
 pub struct AppConfig {
@@ -65,11 +69,28 @@ impl App {
     #[allow(clippy::cast_possible_truncation)]
     #[allow(clippy::cast_sign_loss)]
     pub fn update(&mut self, ctx: &egui::Context, gl_window: &GlutinWindowContext) {
+        gl_window.reset_size();
+
+        let focused_monitor = match gl_window.get_focused_monitor() {
+            Ok(monitor) => Ok(monitor),
+            Err(MonitorError::NotKnownYet) => {
+                // check again soon, the size is set once the monitor is known
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                Err(None)
+            }
+            Err(MonitorError::Failed(message)) => Err(Some(format!(
+                "Couldn't find the current monitor. {message}"
+            ))),
+        };
+        let monitor_error = focused_monitor.as_ref().err().cloned().flatten();
+        let focused_monitor = focused_monitor.ok();
+
         // Set wallpaper
         let frame = egui::containers::Frame {
-            fill: match self.error {
-                Some(_) => Color32::RED,
-                None => self.config.background,
+            fill: if self.error.is_some() || monitor_error.is_some() {
+                Color32::RED
+            } else {
+                self.config.background
             },
             rounding: Rounding {
                 nw: self.config.border_radius,
@@ -115,12 +136,6 @@ impl App {
 
         // render window
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-            let focused_monitor = gl_window.get_focused_monitor();
-            if gl_window.is_visible() && gl_window.is_monitor_guessed() {
-                // check again soon, so the size gets fixed once the real monitor is known
-                ctx.request_repaint_after(std::time::Duration::from_millis(50));
-            }
-
             if let Some(monitor) = focused_monitor.as_ref() {
                 let monitor_height = monitor.size().height;
                 let monitor_width = monitor.size().width;
@@ -136,7 +151,9 @@ impl App {
                 ));
             }
 
-            if let Some(error) = self.error.as_ref() {
+            if let Some(error) = monitor_error.as_ref() {
+                self.render_error_screen(ui, error);
+            } else if let Some(error) = self.error.as_ref() {
                 self.render_error_screen(ui, error);
             } else {
                 self.render_search_screen(ctx, ui, gl_window, preparation.disable_cursor);
@@ -173,8 +190,15 @@ impl App {
                 } + ((self.config.border_width).max(self.config.shadow_size)
                     * ctx.pixels_per_point()) as u32;
                 gl_window.set_size(PhysicalSize { width, height });
-            } else {
-                println!("VONAL: no monitor found")
+            } else if monitor_error.is_some() {
+                // there's no monitor to size the window to, but the error has to be readable
+                let height = ui.cursor().min.y * ctx.pixels_per_point()
+                    + (self.config.border_width).max(self.config.shadow_size)
+                        * ctx.pixels_per_point();
+                gl_window.set_size(PhysicalSize {
+                    width: MONITOR_ERROR_WINDOW_WIDTH,
+                    height: height as u32,
+                });
             }
         });
     }
