@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::sync::OnceLock;
 
 use egui_glow::glow;
 use glutin::config::ConfigTemplateBuilder;
@@ -14,7 +15,7 @@ use winit::dpi::PhysicalSize;
 use winit::event_loop::{EventLoop, EventLoopWindowTarget};
 use winit::platform::wayland::WindowBuilderExtWayland;
 use winit::window::WindowBuilder;
-use x11::xlib::_XDisplay;
+
 
 pub fn create_display<TUserEvent>(
     event_loop: &EventLoop<TUserEvent>,
@@ -236,6 +237,12 @@ impl GlutinWindowContext {
         self.requested_size.set(PhysicalSize::default());
     }
 
+    /// On Wayland a window only learns its monitor once the compositor has shown it,
+    /// so until then the layout is made for a guessed monitor.
+    pub fn is_monitor_guessed(&self) -> bool {
+        self.is_wayland() && self.window.current_monitor().is_none()
+    }
+
     pub fn get_focused_monitor(&self) -> Option<winit::monitor::MonitorHandle> {
         if self.is_wayland() {
             // Wayland doesn't expose the global pointer position
@@ -245,7 +252,9 @@ impl GlutinWindowContext {
                 .or_else(|| self.window.available_monitors().next());
         }
 
-        let pointer = self.query_pointer();
+        let Some(pointer) = self.query_pointer() else {
+            return self.window.current_monitor();
+        };
         let mut monitors = self.window.available_monitors().filter(|monitor| {
             let position = monitor.position();
             let size = monitor.size();
@@ -259,49 +268,36 @@ impl GlutinWindowContext {
         monitors.next()
     }
 
-    fn query_pointer(&self) -> (i32, i32) {
-        let raw_window_handle = self.window().raw_window_handle();
-        let raw_display_handle = self.window().raw_display_handle();
-        let connection = if let RawDisplayHandle::Xlib(raw) = raw_display_handle {
-            raw.display
-        } else {
-            panic!("(Connection) We only support X.org over Xlib")
+    /// The pointer position on the root window, or `None` when it can't be queried.
+    /// Xlib is loaded at runtime, like winit does, so vonal doesn't need libX11 on Wayland.
+    fn query_pointer(&self) -> Option<(i32, i32)> {
+        let RawDisplayHandle::Xlib(display) = self.window().raw_display_handle() else {
+            return None;
         };
-        let window = if let RawWindowHandle::Xlib(raw) = raw_window_handle {
-            raw.window
-        } else {
-            panic!("(Window) We only support X.org over Xlib")
+        let RawWindowHandle::Xlib(window) = self.window().raw_window_handle() else {
+            return None;
         };
-        let mut r: x11::xlib::Window = Default::default();
-        let mut c: x11::xlib::Window = Default::default();
-        let mut x: i32 = Default::default();
-        let mut y: i32 = Default::default();
-        let mut rx: i32 = Default::default();
-        let mut ry: i32 = Default::default();
-        let mut m: u32 = Default::default();
+        let xlib = xlib()?;
 
-        let ptr_r: *mut x11::xlib::Window = &mut r;
-        let ptr_c: *mut x11::xlib::Window = &mut c;
-        let ptr_x: *mut i32 = &mut x;
-        let ptr_y: *mut i32 = &mut y;
-        let ptr_rx: *mut i32 = &mut rx;
-        let ptr_ry: *mut i32 = &mut ry;
-        let ptr_m: *mut u32 = &mut m;
-        unsafe {
-            x11::xlib::XQueryPointer(
-                connection as *mut _XDisplay,
-                window,
-                ptr_r,
-                ptr_c,
-                ptr_rx,
-                ptr_ry,
-                ptr_x,
-                ptr_y,
-                ptr_m,
-            );
-        }
+        let mut root: x11_dl::xlib::Window = 0;
+        let mut child: x11_dl::xlib::Window = 0;
+        let (mut root_x, mut root_y, mut win_x, mut win_y) = (0, 0, 0, 0);
+        let mut mask: u32 = 0;
+        let is_on_screen = unsafe {
+            (xlib.XQueryPointer)(
+                display.display.cast::<x11_dl::xlib::Display>(),
+                window.window,
+                &mut root,
+                &mut child,
+                &mut root_x,
+                &mut root_y,
+                &mut win_x,
+                &mut win_y,
+                &mut mask,
+            )
+        };
 
-        (rx, ry)
+        (is_on_screen != 0).then_some((root_x, root_y))
     }
 }
 
@@ -315,4 +311,16 @@ fn set_swap_interval(
             glutin::surface::SwapInterval::Wait(std::num::NonZeroU32::new(1).unwrap()),
         )
         .unwrap();
+}
+
+fn xlib() -> Option<&'static x11_dl::xlib::Xlib> {
+    static XLIB: OnceLock<Option<x11_dl::xlib::Xlib>> = OnceLock::new();
+    XLIB.get_or_init(|| match x11_dl::xlib::Xlib::open() {
+        Ok(xlib) => Some(xlib),
+        Err(error) => {
+            eprintln!("Failed to load Xlib: {error}");
+            None
+        }
+    })
+    .as_ref()
 }

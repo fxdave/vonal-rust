@@ -116,6 +116,10 @@ impl App {
         // render window
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
             let focused_monitor = gl_window.get_focused_monitor();
+            if gl_window.is_visible() && gl_window.is_monitor_guessed() {
+                // check again soon, so the size gets fixed once the real monitor is known
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
 
             if let Some(monitor) = focused_monitor.as_ref() {
                 let monitor_height = monitor.size().height;
