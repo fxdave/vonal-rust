@@ -209,7 +209,7 @@ fn handle_platform_event(
             gl_window.window().request_redraw();
         }
         Event::UserEvent(UserEvent::CliCommands(commands)) => {
-            parse_cli(commands.0, gl_window, app);
+            parse_cli(commands.0, event_loop, gl_window, app);
         }
         Event::UserEvent(UserEvent::Repaint) => {
             if gl_window.can_draw() {
@@ -250,6 +250,7 @@ fn handle_platform_event(
 
 fn parse_cli(
     commands: Vec<Command>,
+    event_loop: &EventLoopWindowTarget<UserEvent>,
     gl_window: &mut GlutinWindowContext,
     app: &mut app::App,
 ) {
@@ -257,7 +258,7 @@ fn parse_cli(
         match command {
             Command::Show => show_window(gl_window, true),
             Command::Hide => hide_window(gl_window),
-            Command::Toggle => toggle_window(gl_window),
+            Command::Toggle => toggle_window(event_loop, gl_window),
             Command::SetQuery { query } => {
                 app.query = query.into();
                 app.reset_search_input_cursor = true;
@@ -275,14 +276,22 @@ fn restart() {
     std::process::exit(0);
 }
 
-/// Hides the window only when it's where the user is, otherwise shows it like `show`.
-fn toggle_window(gl_window: &GlutinWindowContext) {
-    if gl_window.is_visible() && gl_window.is_on_focused_monitor() {
+/// Hides the window only when it's where the user is, otherwise it's brought there.
+fn toggle_window(
+    event_loop: &EventLoopWindowTarget<UserEvent>,
+    gl_window: &mut GlutinWindowContext,
+) {
+    if !gl_window.is_visible() {
+        show_window(gl_window, true);
+    } else if gl_window.is_on_focused_monitor() {
         hide_window(gl_window);
-        return;
-    }
-    show_window(gl_window, true);
-    if !gl_window.is_wayland() {
+    } else if gl_window.is_wayland() {
+        // The compositor decides where a window goes and puts a new one where the user is
+        gl_window.set_visible(false);
+        gl_window.recreate_hidden_window(event_loop);
+        show_window(gl_window, true);
+    } else {
+        show_window(gl_window, true);
         gl_window.window().focus_window();
     }
 }
