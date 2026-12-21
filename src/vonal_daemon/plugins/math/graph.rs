@@ -158,7 +158,7 @@ fn free_names(expression: &str) -> Vec<String> {
 }
 
 /// The output of graph.py
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct Samples {
     pub mode: String,
     #[serde(default)]

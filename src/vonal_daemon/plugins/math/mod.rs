@@ -98,6 +98,13 @@ impl Math {
             self.reset_plot = false;
         }
         let response = plot.show(ui, |plot_ui| {
+            // egui panics when the view gets too big or too small for f64,
+            // so zooming and panning stop at a limit
+            if let Some(safe) = safe_bounds(&plot_ui.plot_bounds()) {
+                if safe != plot_ui.plot_bounds() {
+                    plot_ui.set_plot_bounds(safe);
+                }
+            }
             for line in &result.graph.lines {
                 plot_ui.line(
                     Line::new(PlotPoints::new(line.clone()))
@@ -180,10 +187,10 @@ impl Plugin for Math {
             }
             Some(MathResult::Text(result)) => {
                 if !result.stdout.is_empty() {
-                    ui.colored_label(Color32::from_white_alpha(255), result.stdout.clone());
+                    ui.colored_label(Color32::from_white_alpha(255), shorten(&result.stdout));
                 }
                 if !result.stderr.is_empty() {
-                    ui.colored_label(Color32::from_white_alpha(64), result.stderr.clone());
+                    ui.colored_label(Color32::from_white_alpha(64), shorten(&result.stderr));
                 }
                 let stdout_to_copy = result.stdout;
                 ui.add(
@@ -262,6 +269,50 @@ fn bounds_to_region(bounds: &PlotBounds) -> [f64; 4] {
     [x0, x1, y0, y1]
 }
 
+/// A long result would make the window huge, so only its start is shown.
+/// Copy still copies all of it.
+fn shorten(text: &str) -> String {
+    const MAX_CHARS: usize = 1000;
+    const MAX_LINES: usize = 20;
+    let mut short: String = text.lines().take(MAX_LINES).collect::<Vec<_>>().join("\n");
+    if let Some((at, _)) = short.char_indices().nth(MAX_CHARS) {
+        short.truncate(at);
+    }
+    if short.len() < text.trim_end().len() {
+        short.push_str(" …");
+    }
+    short
+}
+
+/// How far the view can go from 0. Further, the grid of the plot breaks.
+const VIEW_LIMIT: f64 = 1e100;
+
+/// Keeps one axis of the view inside `VIEW_LIMIT`, and wide enough that its
+/// ends are still different numbers. Inside the limits it gives back the same
+/// numbers. None when it's not a number, like before the first frame.
+fn safe_axis(min: f64, max: f64) -> Option<(f64, f64)> {
+    if !min.is_finite() || !max.is_finite() {
+        return None;
+    }
+    // halves first, so it can't overflow
+    let center = (min * 0.5 + max * 0.5).clamp(-VIEW_LIMIT, VIEW_LIMIT);
+    let smallest = center.abs().max(1.0) * 1e-9;
+    let half = max * 0.5 - min * 0.5;
+    if center == min * 0.5 + max * 0.5 && (smallest..=VIEW_LIMIT).contains(&half) {
+        return Some((min, max));
+    }
+    let half = half.clamp(smallest, VIEW_LIMIT);
+    Some((center - half, center + half))
+}
+
+fn safe_bounds(bounds: &PlotBounds) -> Option<PlotBounds> {
+    let [x0, y0] = bounds.min();
+    let [x1, y1] = bounds.max();
+    let (x0, x1) = safe_axis(x0, x1)?;
+    let (y0, y1) = safe_axis(y0, y1)?;
+    Some(PlotBounds::from_min_max([x0, y0], [x1, y1]))
+}
+
 /// Work for the background thread
 enum Job {
     Text(String),
@@ -318,7 +369,16 @@ impl Job {
                 let output = run_python(&args);
                 let samples = match Samples::parse(&output.stdout) {
                     Ok(samples) => samples,
-                    Err(_) => return MathResult::Text(output),
+                    // the first time it shows what python said, like a SyntaxError
+                    Err(_) if is_new => return MathResult::Text(output),
+                    // after zoom or pan, the graph stays with a short error
+                    Err(error) => Samples {
+                        error: Some(match output.stderr.lines().last() {
+                            Some(line) => line.to_string(),
+                            None => format!("Couldn't draw this area: {error}"),
+                        }),
+                        ..Default::default()
+                    },
                 };
                 let error = samples.error.clone();
                 let graph = samples.into_graph();
@@ -362,5 +422,85 @@ fn run_python(args: &[String]) -> CommandResult {
             stdout: String::new(),
             stderr: format!("{err:?}"),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{pos2, vec2, Event, RawInput, Rect};
+
+    #[test]
+    fn shorten_keeps_short_results() {
+        assert_eq!(shorten("42"), "42");
+        assert_eq!(shorten("a\nb\n"), "a\nb");
+    }
+
+    #[test]
+    fn shorten_cuts_long_results() {
+        let long = "x".repeat(100_000);
+        let short = shorten(&long);
+        assert!(short.chars().count() < 1010 && short.ends_with('…'));
+        let many_lines = "line\n".repeat(1000);
+        assert_eq!(shorten(&many_lines).lines().count(), 20);
+    }
+
+    #[test]
+    fn safe_axis_keeps_normal_views() {
+        assert_eq!(safe_axis(-10.0, 10.0), Some((-10.0, 10.0)));
+        assert_eq!(safe_axis(0.1, 0.2), Some((0.1, 0.2)));
+        assert_eq!(safe_axis(f64::INFINITY, f64::NEG_INFINITY), None);
+    }
+
+    #[test]
+    fn safe_axis_limits_views() {
+        let (min, max) = safe_axis(-1e300, 1e300).unwrap();
+        assert_eq!((min, max), (-VIEW_LIMIT, VIEW_LIMIT));
+        // ends that are the same number are moved apart
+        let (min, max) = safe_axis(1e20, 1e20).unwrap();
+        assert!(max - min >= 1e20 * 1e-9);
+        // far away views come back
+        let (min, max) = safe_axis(1e200, 1e200 + 1e190).unwrap();
+        assert!(max <= 2.0 * VIEW_LIMIT && min < max);
+    }
+
+    /// Zooms the plot of `y == log(x)` many times, like the mouse wheel does
+    fn zoom_many_times(zoom: f32) {
+        let ctx = egui::Context::default();
+        let mut math = Math::new();
+        math.config_graph.height = 300.0;
+        let result = GraphResult {
+            equation: Equation::parse("y == log(x)").unwrap(),
+            graph: Graph {
+                lines: vec![vec![[0.1, -2.3], [1.0, 0.0], [10.0, 2.3]]],
+                ..Default::default()
+            },
+            region: [-10.0, 10.0, -10.0, 10.0],
+            home: [-10.0, 10.0, -10.0, 10.0],
+            error: None,
+            is_new: true,
+        };
+        for _ in 0..1500 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                events: vec![Event::PointerMoved(pos2(400.0, 150.0)), Event::Zoom(zoom)],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    math.show_graph(ui, &result);
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn zooming_out_far_doesnt_crash() {
+        zoom_many_times(0.5);
+    }
+
+    #[test]
+    fn zooming_in_far_doesnt_crash() {
+        zoom_many_times(2.0);
     }
 }

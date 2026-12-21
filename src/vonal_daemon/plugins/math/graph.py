@@ -43,16 +43,28 @@ def value(*args):
     return v if math.isfinite(v) else None
 
 
+# values further than this from 0 are left out, the plot can't show them
+LIMIT = 1e100
+
+
+def point(*args):
+    """A value that can be drawn, or None."""
+    v = value(*args)
+    return v if v is not None and abs(v) <= LIMIT else None
+
+
 def lin(lo, hi, k, count):
-    return lo + (hi - lo) * k / count
+    # this way it can't overflow, even when hi - lo is bigger than a float
+    t = k / count
+    return lo * (1 - t) + hi * t
 
 
 out = {"mode": mode}
 if mode in ("x", "y"):
     ts = [lin(a0, a1, k, n - 1) for k in range(n)]
-    vs = [value(t) for t in ts]
+    vs = [point(t) for t in ts]
     # midpoints help to find jumps (like tan(x) at pi/2)
-    mids = [value((ts[k] + ts[k + 1]) / 2) if vs[k] is not None and vs[k + 1] is not None else None
+    mids = [point((ts[k] + ts[k + 1]) / 2) if vs[k] is not None and vs[k + 1] is not None else None
             for k in range(n - 1)]
     out.update(ts=ts, vs=vs, mids=mids)
     valid = any(v is not None for v in vs)
