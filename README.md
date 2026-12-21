@@ -57,6 +57,27 @@ A python proxy
   - example commands:
     - `= sin(radians(90))` prints `1.0`
     - `= [i for i in range(1000) if i %99 == 0]` shows the numbers between 0 and 999 that are dividable by 99
+    - an expression is shown with its formula, like `√2/3 + 2¹⁰` for `sqrt(2)/3 + 2**10`, which can be copied as Unicode, LaTeX or Python, and its result
+    - `= y == 3**x` draws a graph. Equations with `x` or `y` are plotted: `y == f(x)`, `x == f(y)` and implicit ones like `x**2 + y**2 == 25`. Scroll, drag or ctrl+scroll to move and zoom, double click to reset.
+    - `= [y == x**i for i in range(1, 5)]` or `= [y == sin(x), y == cos(x), x**2 + y**2 == 4]` draws several equations in one graph, with a legend. A list, tuple or comprehension of equations works.
+    - an equation is shown as an analysis (Down, Left/Right and Enter, or click):
+      - **Formula**: the equation written out (`y = 3ˣ`), with a **Copy** button for each format: Unicode, LaTeX (`y = 3^{x}`) and Python (as typed)
+      - **Graph**: the plot, with
+        - **Copy image…**, a live preview of the PNG with its settings: shape (16:9, 4:3, 3:2, 1:1, or custom: drag the corner of the preview), scale (1× to 4×, like DPI: 16:9 at 2× is 1920×1080, and text and lines keep their size at every shape), text size, dark or light theme, solid or transparent background, line width, and the title, grid and legend. Drag or scroll the preview to move it, ctrl+scroll to zoom, double click to go back. Images have the same scale on both axes, whatever their shape. It uses `wl-copy` on Wayland or `xclip` on X11.
+        - **Reset view**, once the graph was moved or zoomed
+
+![Graph](./docs/math-plugin-graph.png)
+
+  Graph settings in the `[math_plugin]` section of the config:
+  ```toml
+  graph_x_min = -10.0       # x range of the first view
+  graph_x_max = 10.0
+  graph_y_min = -10.0       # y range for `x == f(y)` and implicit equations
+  graph_y_max = 10.0
+  graph_samples = 500       # samples of `y == f(x)` and `x == f(y)`
+  graph_grid_samples = 200  # grid size of implicit equations, along the longer side
+  graph_height = 300.0      # height of the plot in pixels
+  ```
 ## pass_plugin
 ![Preview](./docs/password-manager-plugin.png)
 
