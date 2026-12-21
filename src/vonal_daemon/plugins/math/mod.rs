@@ -1086,7 +1086,7 @@ mod tests {
         };
         frame(&mut math, vec![]);
         let mode = math.image_mode.as_ref().unwrap();
-        let (before, camera, before_region) = (mode.preview_rect, mode.camera(), mode.visible_region());
+        let (before, _camera, before_region) = (mode.preview_rect, mode.camera(), mode.visible_region());
         let corner = before.max;
         frame(&mut math, vec![Event::PointerMoved(corner)]);
         frame(&mut math, vec![button(corner, true)]);
@@ -1109,8 +1109,10 @@ mod tests {
         assert!((after.max - to).length() < 1.0, "{after:?} {to:?}");
         // the same scale on the screen, and from the same top left: it shows
         // less of the graph, not a smaller one
-        let scale = |mode: &ImageMode, rect: Rect| mode.camera().units_per_point[0] / rect.width() as f64;
-        assert!((scale(mode, after) / (camera.units_per_point[0] / before.width() as f64) - 1.0).abs() < 1e-3);
+        let [x0, x1, _, _] = mode.visible_region();
+        let shown = |width: f64, rect: Rect| width / rect.width() as f64;
+        let ratio = shown(x1 - x0, after) / shown(before_region[1] - before_region[0], before);
+        assert!((ratio - 1.0).abs() < 0.03, "{ratio}");
         let [ux, uy] = mode.camera().units_per_point;
         assert_eq!(ux, uy);
         let [x0, x1, _, _] = mode.visible_region();

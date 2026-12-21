@@ -12,15 +12,21 @@ use egui::{
 };
 use std::sync::Arc;
 
-use super::{add_lines, row_title, Graph, GraphView, VIEW_LIMIT};
+use super::{add_lines, Graph, GraphView, VIEW_LIMIT};
 use crate::{
-    theme::list::List,
+    theme::list::{List, RowUi},
     utils::screenshot::{self, ImageRequest, ImageTarget},
 };
 
-/// Images are laid out this wide in points, whatever their size in pixels,
-/// so text and lines look the same in every size
-const LAYOUT_WIDTH: f32 = 960.0;
+/// Images are laid out in this many square points, whatever their shape,
+/// like 960×540 for 16:9. A scale gives the pixels for each point, so text
+/// and lines look the same at every scale and shape.
+const LAYOUT_AREA: f32 = 960.0 * 540.0;
+
+/// The size of an image in points, before it's scaled
+fn layout_size(aspect: f32) -> Vec2 {
+    vec2((LAYOUT_AREA * aspect).sqrt(), (LAYOUT_AREA / aspect).sqrt())
+}
 
 /// The space around the graph in an image, see utils/screenshot.rs
 const IMAGE_MARGIN: f32 = 12.0;
@@ -111,7 +117,8 @@ const SHAPES: [(&str, Shape); 4] = [
     ("3:2", Shape::Ratio(3, 2)),
     ("1:1", Shape::Ratio(1, 1)),
 ];
-const WIDTHS: [u32; 4] = [1280, 1920, 2560, 3840];
+/// Pixels for each point of an image, like the DPI of a screen
+const SCALES: [u32; 4] = [1, 2, 3, 4];
 const LINE_WIDTHS: [(&str, f32); 3] = [("Thin", 1.25), ("Normal", 2.0), ("Thick", 3.5)];
 
 /// Colors of the equations on a light background, darker than the dark theme's
@@ -129,8 +136,8 @@ const LIGHT_COLORS: [Color32; 8] = [
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct ImageSettings {
     pub shape: Shape,
-    /// in pixels
-    pub width: u32,
+    /// pixels for each point, see `SCALES`
+    pub scale: u32,
     pub light: bool,
     pub transparent: bool,
     pub line_width: f32,
@@ -143,7 +150,7 @@ impl Default for ImageSettings {
     fn default() -> Self {
         Self {
             shape: Shape::Ratio(16, 9),
-            width: 1920,
+            scale: 2,
             light: false,
             transparent: false,
             line_width: 2.0,
@@ -165,8 +172,8 @@ impl ImageSettings {
 
     /// In pixels
     pub fn size(&self) -> [u32; 2] {
-        let height = (self.width as f32 / self.aspect()).round().max(1.0);
-        [self.width, height as u32]
+        let size = layout_size(self.aspect()) * self.scale as f32;
+        [size.x.round().max(1.0) as u32, size.y.round().max(1.0) as u32]
     }
 }
 
@@ -234,9 +241,7 @@ impl ImageMode {
     /// About the size of the plot in an image, in points. The title takes a
     /// little of it, which doesn't matter for sampling.
     fn plot_size(&self) -> Vec2 {
-        let [width, height] = self.size();
-        let scale = LAYOUT_WIDTH / width as f32;
-        vec2(width as f32, height as f32) * scale - Vec2::splat(2.0 * IMAGE_MARGIN)
+        layout_size(self.settings.aspect()) - Vec2::splat(2.0 * IMAGE_MARGIN)
     }
 
     pub fn camera(&self) -> Camera {
@@ -273,7 +278,7 @@ impl ImageMode {
             ui.ctx(),
             ImageRequest {
                 size,
-                pixels_per_point: size[0] as f32 / LAYOUT_WIDTH,
+                pixels_per_point: size[0] as f32 / layout_size(settings.aspect()).x,
                 visuals,
                 background,
                 target,
@@ -385,12 +390,13 @@ impl ImageMode {
         let plot = self.plot_size();
         let left = camera.center[0] - plot.x as f64 / 2.0 * camera.units_per_point[0];
         let top = camera.center[1] + plot.y as f64 / 2.0 * camera.units_per_point[1];
+        // image points for each point of the preview, before and after
+        let before = layout_size(self.settings.aspect()).x / rect.width().max(1.0);
         self.settings.shape = Shape::Custom(size.x / size.y);
         self.custom_size = Some(size);
-        // the image is always as wide in points: a narrower preview needs
-        // fewer graph units for each point
-        let scale = (size.x / rect.width().max(1.0)) as f64;
-        let units = camera.units_per_point.map(|unit| unit * scale);
+        let after = layout_size(self.settings.aspect()).x / size.x.max(1.0);
+        // graph units for each point of the preview stay the same
+        let units = camera.units_per_point.map(|unit| unit * (before / after) as f64);
         let plot = self.plot_size();
         let camera = Camera {
             center: [
@@ -406,7 +412,7 @@ impl ImageMode {
     /// ctrl+scroll zooms, double click goes back
     fn handle_input(&mut self, ui: &Ui, rect: Rect, response: &egui::Response) {
         // points of the image for each point of the preview
-        let scale = LAYOUT_WIDTH / rect.width();
+        let scale = layout_size(self.settings.aspect()).x / rect.width();
         let mut camera = self.camera();
         self.is_dragged |= response.dragged();
         if response.dragged() {
@@ -434,83 +440,85 @@ impl ImageMode {
         let window = self.view.rect.width() / self.view.rect.height().max(1.0);
         let [width, height] = self.size();
         let mut action = None;
+        let caption = |ui: &mut RowUi, text: &str| {
+            ui.ui.add_space(10.0);
+            ui.ui.colored_label(Color32::from_gray(125), text);
+        };
         ui.add(
             List::new()
                 .with_initally_selected_row(-1)
                 .with_builder(|ui| {
                     ui.row(|ui| {
-                        row_title(ui, "Shape");
-                        for (name, shape) in SHAPES {
-                            if ui.choice(name, settings.shape == shape).activated {
-                                settings.shape = shape;
-                            }
-                        }
+                        setting_title(ui, "Shape");
                         let custom = matches!(settings.shape, Shape::Custom(_));
-                        // starts like the window, then the corner changes it
-                        if ui.choice("Custom", custom).activated && !custom {
-                            settings.shape = Shape::Custom(
-                                window.clamp(CUSTOM_ASPECTS.0, CUSTOM_ASPECTS.1),
-                            );
-                        }
-                    });
-                    ui.row(|ui| {
-                        row_title(ui, "Width");
-                        for width in WIDTHS {
-                            if ui
-                                .choice(&format!("{width}"), settings.width == width)
-                                .activated
-                            {
-                                settings.width = width;
+                        let mut names: Vec<&str> = SHAPES.iter().map(|(name, _)| *name).collect();
+                        names.push("Custom");
+                        let mut selected: Vec<bool> = SHAPES.iter().map(|(_, shape)| settings.shape == *shape).collect();
+                        selected.push(custom);
+                        match ui.segmented(&names, &selected) {
+                            Some(i) if i < SHAPES.len() => settings.shape = SHAPES[i].1,
+                            // starts like the window, then the corner changes it
+                            Some(_) if !custom => {
+                                settings.shape = Shape::Custom(window.clamp(CUSTOM_ASPECTS.0, CUSTOM_ASPECTS.1))
                             }
+                            _ => {}
                         }
                     });
                     ui.row(|ui| {
-                        row_title(ui, "Theme");
-                        if ui.choice("Dark", !settings.light).activated {
-                            settings.light = false;
+                        setting_title(ui, "Scale");
+                        let names: Vec<String> = SCALES.iter().map(|scale| format!("{scale}×")).collect();
+                        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                        let selected: Vec<bool> = SCALES.iter().map(|scale| settings.scale == *scale).collect();
+                        if let Some(i) = ui.segmented(&names, &selected) {
+                            settings.scale = SCALES[i];
                         }
-                        if ui.choice("Light", settings.light).activated {
-                            settings.light = true;
+                        caption(ui, &format!("{width} × {height} px"));
+                    });
+                    ui.row(|ui| {
+                        setting_title(ui, "Theme");
+                        if let Some(i) = ui.segmented(&["Dark", "Light"], &[!settings.light, settings.light]) {
+                            settings.light = i == 1;
                         }
                     });
                     ui.row(|ui| {
-                        row_title(ui, "Background");
-                        if ui.choice("Solid", !settings.transparent).activated {
-                            settings.transparent = false;
-                        }
-                        if ui.choice("Transparent", settings.transparent).activated {
-                            settings.transparent = true;
+                        setting_title(ui, "Background");
+                        let transparent = settings.transparent;
+                        if let Some(i) = ui.segmented(&["Solid", "Transparent"], &[!transparent, transparent]) {
+                            settings.transparent = i == 1;
                         }
                     });
                     ui.row(|ui| {
-                        row_title(ui, "Lines");
-                        for (name, line_width) in LINE_WIDTHS {
-                            if ui.choice(name, settings.line_width == line_width).activated {
-                                settings.line_width = line_width;
-                            }
+                        setting_title(ui, "Lines");
+                        let names: Vec<&str> = LINE_WIDTHS.iter().map(|(name, _)| *name).collect();
+                        let selected: Vec<bool> = LINE_WIDTHS.iter().map(|(_, w)| settings.line_width == *w).collect();
+                        if let Some(i) = ui.segmented(&names, &selected) {
+                            settings.line_width = LINE_WIDTHS[i].1;
                         }
                     });
                     ui.row(|ui| {
-                        row_title(ui, "Show");
-                        if ui.choice("Title", settings.title).activated {
-                            settings.title = !settings.title;
+                        setting_title(ui, "Show");
+                        // each can be on or off
+                        let mut names = vec!["Title", "Grid"];
+                        let mut selected = vec![settings.title, settings.grid];
+                        if has_legend {
+                            names.push("Legend");
+                            selected.push(settings.legend);
                         }
-                        if ui.choice("Grid", settings.grid).activated {
-                            settings.grid = !settings.grid;
-                        }
-                        if has_legend && ui.choice("Legend", settings.legend).activated {
-                            settings.legend = !settings.legend;
+                        match ui.segmented(&names, &selected) {
+                            Some(0) => settings.title = !settings.title,
+                            Some(1) => settings.grid = !settings.grid,
+                            Some(_) => settings.legend = !settings.legend,
+                            None => {}
                         }
                     });
+                    ui.passive_row(|ui| ui.add_space(10.0));
                     ui.row(|ui| {
-                        row_title(ui, "");
-                        if ui
-                            .secondary_action(&format!("Copy {width}×{height}"))
-                            .activated
-                        {
+                        setting_title(ui, "");
+                        if ui.filled_action("Copy image").activated {
                             action = Some(ImageAction::Copy);
                         }
-                        if ui.secondary_action("Back").activated {
+                        ui.ui.add_space(4.0);
+                        if ui.primary_action("Back").activated {
                             action = Some(ImageAction::Back);
                         }
                     });
@@ -523,6 +531,18 @@ impl ImageMode {
         self.settings = settings;
         action
     }
+}
+
+/// The name of a setting, in the middle of its control's height
+fn setting_title(row: &mut RowUi, title: &str) {
+    let (rect, _) = row.ui.allocate_exact_size(vec2(90.0, 24.0), Sense::hover());
+    row.ui.painter().text(
+        rect.left_center(),
+        egui::Align2::LEFT_CENTER,
+        title,
+        egui::TextStyle::Body.resolve(row.ui.style()),
+        Color32::from_gray(150),
+    );
 }
 
 /// Between the preview and the settings next to it, in points
@@ -649,10 +669,11 @@ mod tests {
         let mut settings = ImageSettings::default();
         assert_eq!(settings.size(), [1920, 1080]);
         settings.shape = Shape::Ratio(1, 1);
-        settings.width = 1280;
-        assert_eq!(settings.size(), [1280, 1280]);
+        settings.scale = 1;
+        assert_eq!(settings.size(), [720, 720]);
         settings.shape = Shape::Custom(4.0);
-        assert_eq!(settings.size(), [1280, 320]);
+        settings.scale = 3;
+        assert_eq!(settings.size(), [4320, 1080]);
     }
 
     #[test]
