@@ -284,8 +284,10 @@ fn shorten(text: &str) -> String {
     short
 }
 
-/// How far the view can go from 0. Further, the grid of the plot breaks.
-const VIEW_LIMIT: f64 = 1e100;
+/// How far the view can go from 0. egui pans with f32 math (pixels times
+/// units per pixel), which overflows to NaN when the view is wider than
+/// about 1e38 units per pixel, and then the plot panics.
+const VIEW_LIMIT: f64 = 1e30;
 
 /// Keeps one axis of the view inside `VIEW_LIMIT`, and wide enough that its
 /// ends are still different numbers. Inside the limits it gives back the same
@@ -464,13 +466,13 @@ mod tests {
         assert!(max <= 2.0 * VIEW_LIMIT && min < max);
     }
 
-    /// Zooms the plot of `y == log(x)` many times, like the mouse wheel does
-    fn zoom_many_times(zoom: f32) {
+    /// Zooms and pans the plot of an equation many times, like the mouse wheel does
+    fn zoom_many_times(equation: &str, zoom: f32) {
         let ctx = egui::Context::default();
         let mut math = Math::new();
         math.config_graph.height = 300.0;
         let result = GraphResult {
-            equation: Equation::parse("y == log(x)").unwrap(),
+            equation: Equation::parse(equation).unwrap(),
             graph: Graph {
                 lines: vec![vec![[0.1, -2.3], [1.0, 0.0], [10.0, 2.3]]],
                 ..Default::default()
@@ -483,7 +485,12 @@ mod tests {
         for _ in 0..1500 {
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
-                events: vec![Event::PointerMoved(pos2(400.0, 150.0)), Event::Zoom(zoom)],
+                events: vec![
+                    Event::PointerMoved(pos2(400.0, 150.0)),
+                    Event::Zoom(zoom),
+                    // scrolling pans, which overflowed f32 inside egui when zoomed out
+                    Event::Scroll(vec2(7.0, 10.0)),
+                ],
                 ..Default::default()
             };
             let _ = ctx.run(input, |ctx| {
@@ -496,11 +503,13 @@ mod tests {
 
     #[test]
     fn zooming_out_far_doesnt_crash() {
-        zoom_many_times(0.5);
+        zoom_many_times("y == log(x)", 0.5);
+        zoom_many_times("x**2 + y**2 == 25", 0.5);
     }
 
     #[test]
     fn zooming_in_far_doesnt_crash() {
-        zoom_many_times(2.0);
+        zoom_many_times("y == log(x)", 2.0);
+        zoom_many_times("x**2 + y**2 == 25", 2.0);
     }
 }

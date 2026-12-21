@@ -43,8 +43,8 @@ def value(*args):
     return v if math.isfinite(v) else None
 
 
-# values further than this from 0 are left out, the plot can't show them
-LIMIT = 1e100
+# values further than this from 0 are left out, the view can't go there (VIEW_LIMIT)
+LIMIT = 1e30
 
 
 def point(*args):
