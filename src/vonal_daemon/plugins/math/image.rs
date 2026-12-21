@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use super::{add_lines, Graph, GraphView, VIEW_LIMIT};
 use crate::{
-    theme::list::{List, RowUi},
+    theme::list::List,
     utils::screenshot::{self, ImageRequest, ImageTarget},
 };
 
@@ -118,7 +118,9 @@ const SHAPES: [(&str, Shape); 4] = [
     ("1:1", Shape::Ratio(1, 1)),
 ];
 /// Pixels for each point of an image, like the DPI of a screen
-const SCALES: [u32; 4] = [1, 2, 3, 4];
+const SCALES: [(&str, u32); 4] = [("1×", 1), ("2×", 2), ("3×", 3), ("4×", 4)];
+/// How big the text of an image is, times its usual size
+const TEXT_SIZES: [(&str, f32); 4] = [("Small", 0.8), ("Normal", 1.0), ("Large", 1.3), ("Huge", 1.7)];
 const LINE_WIDTHS: [(&str, f32); 3] = [("Thin", 1.25), ("Normal", 2.0), ("Thick", 3.5)];
 
 /// Colors of the equations on a light background, darker than the dark theme's
@@ -141,6 +143,8 @@ pub struct ImageSettings {
     pub light: bool,
     pub transparent: bool,
     pub line_width: f32,
+    /// times the usual size of text, see `TEXT_SIZES`
+    pub text_size: f32,
     pub legend: bool,
     pub grid: bool,
     pub title: bool,
@@ -154,6 +158,7 @@ impl Default for ImageSettings {
             light: false,
             transparent: false,
             line_width: 2.0,
+            text_size: 1.0,
             legend: true,
             grid: true,
             title: false,
@@ -440,84 +445,64 @@ impl ImageMode {
         let window = self.view.rect.width() / self.view.rect.height().max(1.0);
         let [width, height] = self.size();
         let mut action = None;
-        let caption = |ui: &mut RowUi, text: &str| {
-            ui.ui.add_space(10.0);
-            ui.ui.colored_label(Color32::from_gray(125), text);
-        };
         ui.add(
             List::new()
                 .with_initally_selected_row(-1)
                 .with_builder(|ui| {
                     ui.row(|ui| {
-                        setting_title(ui, "Shape");
+                        ui.setting_label("Shape");
                         let custom = matches!(settings.shape, Shape::Custom(_));
                         let mut names: Vec<&str> = SHAPES.iter().map(|(name, _)| *name).collect();
                         names.push("Custom");
-                        let mut selected: Vec<bool> = SHAPES.iter().map(|(_, shape)| settings.shape == *shape).collect();
+                        let mut selected: Vec<bool> =
+                            SHAPES.iter().map(|(_, shape)| settings.shape == *shape).collect();
                         selected.push(custom);
                         match ui.segmented(&names, &selected) {
                             Some(i) if i < SHAPES.len() => settings.shape = SHAPES[i].1,
                             // starts like the window, then the corner changes it
                             Some(_) if !custom => {
-                                settings.shape = Shape::Custom(window.clamp(CUSTOM_ASPECTS.0, CUSTOM_ASPECTS.1))
+                                settings.shape =
+                                    Shape::Custom(window.clamp(CUSTOM_ASPECTS.0, CUSTOM_ASPECTS.1))
                             }
                             _ => {}
                         }
                     });
                     ui.row(|ui| {
-                        setting_title(ui, "Scale");
-                        let names: Vec<String> = SCALES.iter().map(|scale| format!("{scale}×")).collect();
-                        let names: Vec<&str> = names.iter().map(String::as_str).collect();
-                        let selected: Vec<bool> = SCALES.iter().map(|scale| settings.scale == *scale).collect();
-                        if let Some(i) = ui.segmented(&names, &selected) {
-                            settings.scale = SCALES[i];
-                        }
-                        caption(ui, &format!("{width} × {height} px"));
+                        ui.setting_label("Scale");
+                        ui.select(&mut settings.scale, &SCALES);
+                        ui.ui.add_space(6.0);
+                        ui.ui.colored_label(Color32::from_gray(125), format!("{width} × {height} px"));
                     });
                     ui.row(|ui| {
-                        setting_title(ui, "Theme");
-                        if let Some(i) = ui.segmented(&["Dark", "Light"], &[!settings.light, settings.light]) {
-                            settings.light = i == 1;
-                        }
+                        ui.setting_label("Text");
+                        ui.select(&mut settings.text_size, &TEXT_SIZES);
                     });
                     ui.row(|ui| {
-                        setting_title(ui, "Background");
-                        let transparent = settings.transparent;
-                        if let Some(i) = ui.segmented(&["Solid", "Transparent"], &[!transparent, transparent]) {
-                            settings.transparent = i == 1;
-                        }
+                        ui.setting_label("Lines");
+                        ui.select(&mut settings.line_width, &LINE_WIDTHS);
                     });
                     ui.row(|ui| {
-                        setting_title(ui, "Lines");
-                        let names: Vec<&str> = LINE_WIDTHS.iter().map(|(name, _)| *name).collect();
-                        let selected: Vec<bool> = LINE_WIDTHS.iter().map(|(_, w)| settings.line_width == *w).collect();
-                        if let Some(i) = ui.segmented(&names, &selected) {
-                            settings.line_width = LINE_WIDTHS[i].1;
-                        }
+                        ui.setting_label("Theme");
+                        ui.select(&mut settings.light, &[("Dark", false), ("Light", true)]);
                     });
                     ui.row(|ui| {
-                        setting_title(ui, "Show");
-                        // each can be on or off
-                        let mut names = vec!["Title", "Grid"];
-                        let mut selected = vec![settings.title, settings.grid];
+                        ui.setting_label("Background");
+                        ui.select(&mut settings.transparent, &[("Solid", false), ("Transparent", true)]);
+                    });
+                    ui.row(|ui| {
+                        ui.setting_label("Show");
+                        let ImageSettings { title, grid, legend, .. } = &mut settings;
+                        let mut options = vec![("Title", title), ("Grid", grid)];
                         if has_legend {
-                            names.push("Legend");
-                            selected.push(settings.legend);
+                            options.push(("Legend", legend));
                         }
-                        match ui.segmented(&names, &selected) {
-                            Some(0) => settings.title = !settings.title,
-                            Some(1) => settings.grid = !settings.grid,
-                            Some(_) => settings.legend = !settings.legend,
-                            None => {}
-                        }
+                        ui.toggles(&mut options);
                     });
                     ui.passive_row(|ui| ui.add_space(10.0));
                     ui.row(|ui| {
-                        setting_title(ui, "");
                         if ui.filled_action("Copy image").activated {
                             action = Some(ImageAction::Copy);
                         }
-                        ui.ui.add_space(4.0);
                         if ui.primary_action("Back").activated {
                             action = Some(ImageAction::Back);
                         }
@@ -531,18 +516,6 @@ impl ImageMode {
         self.settings = settings;
         action
     }
-}
-
-/// The name of a setting, in the middle of its control's height
-fn setting_title(row: &mut RowUi, title: &str) {
-    let (rect, _) = row.ui.allocate_exact_size(vec2(90.0, 24.0), Sense::hover());
-    row.ui.painter().text(
-        rect.left_center(),
-        egui::Align2::LEFT_CENTER,
-        title,
-        egui::TextStyle::Body.resolve(row.ui.style()),
-        Color32::from_gray(150),
-    );
 }
 
 /// Between the preview and the settings next to it, in points
@@ -625,8 +598,14 @@ fn draw(
     title: String,
 ) -> Arc<dyn Fn(&mut Ui) + Send + Sync> {
     Arc::new(move |ui: &mut Ui| {
+        // the plot's labels and the legend use the style's text sizes
+        for font in ui.style_mut().text_styles.values_mut() {
+            font.size *= settings.text_size;
+        }
         if settings.title {
-            ui.vertical_centered(|ui| ui.label(RichText::new(&title).size(22.0).strong()));
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(&title).size(22.0 * settings.text_size).strong())
+            });
             ui.add_space(6.0);
         }
         let mut plot = Plot::new("math_graph_image")

@@ -62,7 +62,7 @@ A python proxy
     - an equation is shown as an analysis (Down, Left/Right and Enter, or click):
       - **Formula**: the equation written out (`y = 3ˣ`), with a **Copy** button for each format: Unicode, LaTeX (`y = 3^{x}`) and Python (as typed)
       - **Graph**: the plot, with
-        - **Copy image…**, a live preview of the PNG with its settings: shape (16:9, 4:3, 3:2, 1:1, or custom: drag the corner of the preview), scale (1× to 4×, like DPI: 16:9 at 2× is 1920×1080, and text and lines keep their size at every shape), dark or light theme, solid or transparent background, line width, and the title, grid and legend. Drag or scroll the preview to move it, ctrl+scroll to zoom, double click to go back. Images have the same scale on both axes, whatever their shape. It uses `wl-copy` on Wayland or `xclip` on X11.
+        - **Copy image…**, a live preview of the PNG with its settings: shape (16:9, 4:3, 3:2, 1:1, or custom: drag the corner of the preview), scale (1× to 4×, like DPI: 16:9 at 2× is 1920×1080, and text and lines keep their size at every shape), text size, dark or light theme, solid or transparent background, line width, and the title, grid and legend. Drag or scroll the preview to move it, ctrl+scroll to zoom, double click to go back. Images have the same scale on both axes, whatever their shape. It uses `wl-copy` on Wayland or `xclip` on X11.
         - **Reset view**, once the graph was moved or zoomed
 
 ![Graph](./docs/math-plugin-graph.png)
