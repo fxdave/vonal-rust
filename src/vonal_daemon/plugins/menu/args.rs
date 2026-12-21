@@ -2,7 +2,10 @@
 
 use serde_json::{Map, Number, Value};
 
-use super::request::{AnswerValue, Choice, MenuReply, MenuRequest, Question, QuestionKind};
+use super::request::{
+    AnswerValue, Choice, Form, MenuAction, MenuReply, MenuRequest, Question, QuestionKind,
+    Shortcut, ACTION_EXIT_CODE, MAX_ACTIONS,
+};
 use crate::common::PluginOutput;
 
 pub const USAGE: &str = "\
@@ -23,25 +26,82 @@ Options:
   --confirm QUESTION    ask yes or no, the answer is the exit code
   --default VALUE       preselected item, or prefilled text
                         (give it more times with --multi)
+  --selected-row N      preselect the Nth item, counted from 0
   --required            an empty answer is not accepted
   --index               print the index of the item instead (-1 for typed text)
+  --format FORMAT       what is printed for an item: s its value, i its index,
+                        d its index from 1, q its value quoted for the shell,
+                        f the typed text, F that quoted. E.g. 'i s'
   --timeout SECONDS     cancel the menu after this many seconds
   --json                read a list of questions as JSON from stdin,
-                        print the answers as a JSON object
+                        print the answers as a JSON object (see below)
   --                    the rest are items, even if they start with -
   -h, --help            show this help
 
+Looks, all optional:
+  --message TEXT        a line under the search bar
+  --image PATH|ICON     a picture above the items
+  --active ROWS         items in blue. ROWS are indexes and ranges like
+                        rofi's: 0,2 or 5: or -1 (the last) or 2:4
+  --urgent ROWS         items in red
+  --buttons             the items are buttons side by side, like a dialog's
+  --lines N             how many items are shown at once
+  --markup              items have Pango markup like <b>, which is removed
+  --separator TEXT      items on stdin are split by TEXT, not by lines
+
+Actions, other ways to pick an item:
+  --action LABEL[=KEY]  a button on each item, and a key like Alt+d.
+                        The first action exits with 10, the second with 11…
+  --action =KEY         only a key, without a button
+
+Row options, after an item, like rofi's (`printf` makes \\0 and \\x1f):
+  printf 'Music\\0icon\\x1ffolder-music\\x1fdescription\\x1f~/Music\\n'
+  icon NAME|PATH        a name of the icon theme, or an SVG or PNG file.
+                        Fallbacks are separated by commas.
+  description TEXT      dim text after the item, which is searched too
+  meta WORDS            hidden words which find the item
+  display TEXT          shown instead of the item, which is still printed
+  active, urgent true   the item is blue, or red
+  nonselectable true    shown, but it can't be picked
+  header true           a section title over the items after it
+  permanent true        shown whatever is typed
+  A line `\\0prompt\\x1fTEXT` sets the prompt, and so do message, active
+  and urgent lines.
+
+rofi's dmenu options work too, so rofi scripts can switch to vonal:
+  -dmenu -p -mesg -a -u -l -i -sep -format -selected-row -select
+  -multi-select -password -markup-rows -no-custom -only-match
+  -kb-custom-1 … -kb-custom-19 (exit 10 … 28). Theme options are ignored.
+
+--json reads a list of questions, or an object with them:
+  {\"questions\": [...], \"timeout\": 30, \"lines\": 8,
+   \"form\": true, \"prompt\": \"Image\", \"message\": \"…\", \"submit\": \"Save\"}
+  form: every question on one page as settings, then a submit button.
+        Only select, multi and confirm questions.
+  question: id, type (select multi text password confirm number), prompt,
+        message, image, options, default (a list for multi), selected_row,
+        required, text (typed text is accepted too), buttons,
+        actions ([\"Edit\", {\"label\": \"Delete\", \"key\": \"Alt+d\"}])
+  option: a string like an item, or {\"label\", \"value\", \"icon\",
+        \"description\", \"meta\", \"active\", \"urgent\", \"nonselectable\",
+        \"permanent\"}, or {\"header\": \"Title\"}
+  The answers: {\"id\": answer, ...}, a string, a list of strings for multi,
+  a number, or true/false for confirm.
+
 Exit status:
-  0  answered (or `yes` to --confirm)
-  1  cancelled: Escape, hidden, timed out, replaced by another menu,
-     or `no` to --confirm
-  2  error, e.g. the daemon is not running or the arguments are wrong
+  0      answered (or `yes` to --confirm)
+  1      cancelled: Escape, hidden, timed out, replaced by another menu,
+         or `no` to --confirm
+  2      error, e.g. the daemon is not running or the arguments are wrong
+  10-28  picked by an action: the first is 10
 
 Examples:
   printf 'red\\ngreen\\nblue\\n' | vonalc menu --prompt 'Color?'
   vonalc menu -- yes no
   vonalc menu --confirm 'Shut down?' && systemctl poweroff
   name=$(vonalc menu --text --prompt 'Your name?')
+  printf 'Files\\0icon\\x1fsystem-file-manager\\n' | vonalc menu
+  ls | vonalc menu --action 'Delete=Alt+d' --message 'Alt+d deletes'
 ";
 
 #[derive(Debug, Default, PartialEq)]
@@ -49,10 +109,20 @@ pub struct MenuArgs {
     pub request: MenuRequest,
     /// print the indexes of the picked items
     pub index: bool,
+    /// what is printed for each picked item, like rofi's -format
+    pub format: Option<String>,
     /// the questions are on stdin, the answers are printed as JSON
     pub json: bool,
     /// `-` was given: the items are the lines of stdin
     pub stdin_items: bool,
+    /// splits the items of stdin instead of new lines
+    pub separator: Option<String>,
+    /// the items have Pango markup, which is removed
+    pub markup: bool,
+    /// the items in blue
+    pub active: Vec<Rows>,
+    /// the items in red
+    pub urgent: Vec<Rows>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -77,18 +147,59 @@ pub fn parse(args: &[&str], stdin: Option<&str>) -> Result<Parsed, String> {
             return Ok(Parsed::NeedsStdin);
         };
         if !menu.json {
-            add_stdin_items(&mut menu, input);
+            add_stdin_items(&mut menu, input).map_err(|error| format!("vonalc menu: {error}"))?;
         } else if !input.trim().is_empty() {
             let request =
                 parse_json(input).map_err(|error| format!("vonalc menu --json: {error}"))?;
             menu.request.questions = request.questions;
             menu.request.timeout = request.timeout.or(menu.request.timeout);
+            menu.request.lines = request.lines.or(menu.request.lines);
+            menu.request.form = request.form;
         }
+    }
+    if !menu.json {
+        finish_items(&mut menu);
     }
 
     validate(&menu.request).map_err(|error| format!("vonalc menu: {error}"))?;
     Ok(Parsed::Menu(menu))
 }
+
+/// Options of rofi which are only about its looks: they're ignored, with
+/// their value
+const IGNORED_WITH_VALUE: &[&str] = &[
+    "-theme",
+    "-theme-str",
+    "-window-title",
+    "-w",
+    "-config",
+    "-matching",
+    "-ellipsize-mode",
+    "-display-columns",
+    "-display-column-separator",
+    "-ballot-selected-str",
+    "-ballot-unselected-str",
+    "-font",
+    "-location",
+    "-width",
+    "-icon-theme",
+    "-monitor",
+    "-m",
+];
+/// Options of rofi which vonal does anyway, or which are only about looks
+const IGNORED: &[&str] = &[
+    "-dmenu",
+    "-i",
+    "-case-insensitive",
+    "-no-custom",
+    "-only-match",
+    "-sync",
+    "-show-icons",
+    "-no-fixed-num-lines",
+    "-keep-right",
+    "-no-config",
+    "-normal-window",
+];
 
 /// Parses the arguments after `menu`
 fn parse_args(args: &[&str]) -> Result<Parsed, String> {
@@ -112,6 +223,12 @@ fn parse_args(args: &[&str]) -> Result<Parsed, String> {
                     .ok_or(format!("{name} needs a value")),
             }
         };
+        let number = |name: &str, value: String| -> Result<usize, String> {
+            value
+                .trim()
+                .parse()
+                .map_err(|_| format!("{name} needs a whole number, not \"{value}\""))
+        };
 
         match name {
             "--" => {
@@ -119,17 +236,21 @@ fn parse_args(args: &[&str]) -> Result<Parsed, String> {
             }
             "-h" | "--help" => return Ok(Parsed::Help),
             "-p" | "--prompt" => question.prompt = value()?,
-            "--multi" => kinds.push(QuestionKind::Multi),
+            "--multi" | "-multi-select" => kinds.push(QuestionKind::Multi),
             "--text" => question.allow_text = true,
-            "--password" => kinds.push(QuestionKind::Password),
+            "--password" | "-password" => kinds.push(QuestionKind::Password),
             "--number" => kinds.push(QuestionKind::Number),
             "--confirm" => {
                 kinds.push(QuestionKind::Confirm);
                 question.prompt = value()?;
             }
-            "--default" => question.defaults.push(value()?),
+            "--default" | "-select" => question.defaults.push(value()?),
+            "--selected-row" | "-selected-row" => {
+                question.selected_row = Some(number(name, value()?)?)
+            }
             "--required" => question.required = true,
             "--index" => menu.index = true,
+            "--format" | "-format" => menu.format = Some(value()?),
             "--json" => menu.json = true,
             "--timeout" => {
                 let seconds = value()?;
@@ -138,6 +259,37 @@ fn parse_args(args: &[&str]) -> Result<Parsed, String> {
                         format!("--timeout needs whole seconds, not \"{seconds}\"")
                     })?);
             }
+            "--message" | "-mesg" => question.message = value()?,
+            "--image" => question.image = Some(value()?),
+            "--active" | "-a" => menu.active.push(Rows::parse(&value()?)?),
+            "--urgent" | "-u" => menu.urgent.push(Rows::parse(&value()?)?),
+            "--buttons" => question.buttons = true,
+            "--lines" | "-l" => menu.request.lines = Some(number(name, value()?)?.max(1)),
+            "--markup" | "-markup-rows" => menu.markup = true,
+            "--separator" | "-sep" => menu.separator = Some(value()?).filter(|sep| !sep.is_empty()),
+            "--action" => {
+                let action = parse_action(&value()?)?;
+                let slot = question.actions.len();
+                set_action(&mut question.actions, slot, action)?;
+            }
+            option if option.starts_with("-kb-custom-") => {
+                let slot = option["-kb-custom-".len()..]
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=MAX_ACTIONS).contains(n))
+                    .ok_or(format!("{option}: the number can be 1 to {MAX_ACTIONS}"))?;
+                // rofi's key names, like `Alt+1` or `Control+Return`
+                let shortcut = Shortcut::parse(&value()?)?;
+                let action = MenuAction {
+                    label: String::new(),
+                    shortcut: Some(shortcut),
+                };
+                set_action(&mut question.actions, slot - 1, action)?;
+            }
+            option if IGNORED_WITH_VALUE.contains(&option) => {
+                value()?;
+            }
+            option if IGNORED.contains(&option) => {}
             option if option.starts_with('-') && option.len() > 1 => {
                 return Err(format!("unknown option {option}, see `vonalc menu --help`"));
             }
@@ -160,22 +312,118 @@ fn parse_args(args: &[&str]) -> Result<Parsed, String> {
         if question.allow_text || !items.is_empty() || menu.stdin_items {
             return Err("--confirm takes no items and no --text".into());
         }
-        question.options = vec![Choice::parse("Yes\tyes"), Choice::parse("No\tno")];
+        question.options = confirm_options();
     }
     question
         .options
         .extend(items.iter().map(|item| Choice::parse(item)));
 
     if menu.json {
-        if question != Question::default() {
+        if question != Question::default() || has_looks(&menu) {
             return Err(
-                "--json takes the questions from stdin, only --timeout can be added".into(),
+                "--json takes the questions from stdin, only --timeout and --lines can be added"
+                    .into(),
             );
         }
     } else {
         menu.request.questions.push(question);
     }
     Ok(Parsed::Menu(menu))
+}
+
+fn has_looks(menu: &MenuArgs) -> bool {
+    menu.index
+        || menu.format.is_some()
+        || menu.markup
+        || menu.separator.is_some()
+        || !menu.active.is_empty()
+        || !menu.urgent.is_empty()
+}
+
+fn confirm_options() -> Vec<Choice> {
+    vec![Choice::parse("Yes\tyes"), Choice::parse("No\tno")]
+}
+
+/// `LABEL`, `LABEL=KEY` or `=KEY`
+fn parse_action(text: &str) -> Result<MenuAction, String> {
+    let (label, key) = match text.rsplit_once('=') {
+        Some((label, key)) => (label, Some(key)),
+        None => (text, None),
+    };
+    let shortcut = key.map(Shortcut::parse).transpose()?;
+    if label.is_empty() && shortcut.is_none() {
+        return Err("--action needs a label, a key, or both: LABEL=KEY".into());
+    }
+    Ok(MenuAction {
+        label: label.into(),
+        shortcut,
+    })
+}
+
+fn set_action(
+    actions: &mut Vec<Option<MenuAction>>,
+    slot: usize,
+    action: MenuAction,
+) -> Result<(), String> {
+    if slot >= MAX_ACTIONS {
+        return Err(format!("there can be at most {MAX_ACTIONS} actions"));
+    }
+    if actions.len() <= slot {
+        actions.resize(slot + 1, None);
+    }
+    actions[slot] = Some(action);
+    Ok(())
+}
+
+/// Indexes and ranges of rows, like rofi's `-a`: `5`, `-1` (the last),
+/// `2:4` (2 and 3), `-3:` (the last 3), `7-10` (7 to 10), separated by
+/// commas
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rows(Vec<(Option<i64>, Option<i64>)>);
+
+impl Rows {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let bad = || format!("\"{text}\" is not a list of rows like 0,2 or 5: or -1");
+        let number = |text: &str| -> Result<Option<i64>, String> {
+            match text.trim() {
+                "" => Ok(None),
+                text => text.parse().map(Some).map_err(|_| bad()),
+            }
+        };
+        let mut ranges = Vec::new();
+        for part in text.split(',').map(str::trim).filter(|part| !part.is_empty()) {
+            let range = if let Some((start, end)) = part.split_once(':') {
+                (number(start)?, number(end)?)
+            } else if let Some((start, end)) = part
+                .split_once('-')
+                .filter(|(start, end)| !start.is_empty() && !end.is_empty())
+            {
+                // the old notation, the end is in it
+                let (start, end) = (number(start)?.ok_or_else(bad)?, number(end)?.ok_or_else(bad)?);
+                (Some(start), Some(end + 1))
+            } else {
+                let index = number(part)?.ok_or_else(bad)?;
+                // `-1` is up to the end
+                (Some(index), Some(if index == -1 { i64::MAX } else { index + 1 }))
+            };
+            ranges.push(range);
+        }
+        if ranges.is_empty() {
+            return Err(bad());
+        }
+        Ok(Self(ranges))
+    }
+
+    /// Whether the `index`th of `count` rows is in it
+    pub fn contains(&self, index: usize, count: usize) -> bool {
+        let count = count as i64;
+        let resolve = |at: i64| if at < 0 { count + at } else { at.min(count) };
+        self.0.iter().any(|(start, end)| {
+            let start = resolve(start.unwrap_or(0));
+            let end = resolve(end.unwrap_or(count));
+            (start..end).contains(&(index as i64))
+        })
+    }
 }
 
 /// Whether the items of the question are still to be read from stdin
@@ -193,21 +441,82 @@ fn wants_stdin_items(args: &MenuArgs) -> bool {
     }
 }
 
-/// Adds the lines of stdin as items
-fn add_stdin_items(args: &mut MenuArgs, input: &str) {
-    if let Some(question) = args.request.questions.first_mut() {
-        question.options.extend(
-            input
-                .lines()
-                .map(|line| line.trim_end_matches('\r'))
-                .filter(|line| !line.is_empty())
-                .map(Choice::parse),
-        );
-        // `--text` with items piped in is a select that accepts typed text
-        if question.kind == QuestionKind::Text && !question.options.is_empty() {
-            question.kind = QuestionKind::Select;
+/// Adds the lines of stdin as items. Lines like rofi's `\0prompt\x1fText`
+/// set the question instead.
+fn add_stdin_items(args: &mut MenuArgs, input: &str) -> Result<(), String> {
+    let separator = args.separator.clone();
+    let Some(question) = args.request.questions.first_mut() else {
+        return Ok(());
+    };
+    let items: Vec<&str> = match &separator {
+        Some(separator) => input
+            .trim_end_matches(['\n', '\r'])
+            .split(separator.as_str())
+            .collect(),
+        None => input.lines().map(|line| line.trim_end_matches('\r')).collect(),
+    };
+    for item in items.into_iter().filter(|item| !item.is_empty()) {
+        match item.strip_prefix('\0') {
+            Some(option) => {
+                let (key, value) = option.split_once('\x1f').unwrap_or((option, ""));
+                match key {
+                    "prompt" => question.prompt = value.into(),
+                    "message" => question.message = value.into(),
+                    "active" => args.active.push(Rows::parse(value)?),
+                    "urgent" => args.urgent.push(Rows::parse(value)?),
+                    "markup-rows" => args.markup = value == "true",
+                    // the rest are about rofi's script mode or its looks
+                    _ => {}
+                }
+            }
+            None => question.options.push(Choice::parse(item)),
         }
     }
+    // `--text` with items piped in is a select that accepts typed text
+    if question.kind == QuestionKind::Text && !question.options.is_empty() {
+        question.kind = QuestionKind::Select;
+    }
+    Ok(())
+}
+
+/// Marks the active and urgent items, and removes their markup
+fn finish_items(args: &mut MenuArgs) {
+    let Some(question) = args.request.questions.first_mut() else {
+        return;
+    };
+    let count = question.options.len();
+    for (index, option) in question.options.iter_mut().enumerate() {
+        if args.active.iter().any(|rows| rows.contains(index, count)) {
+            option.active = true;
+        }
+        if args.urgent.iter().any(|rows| rows.contains(index, count)) {
+            option.urgent = true;
+        }
+        if args.markup {
+            option.label = strip_markup(&option.label);
+            option.description = strip_markup(&option.description);
+        }
+    }
+}
+
+/// The text of Pango markup, without its tags
+pub fn strip_markup(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut in_tag = false;
+    for c in text.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            c if !in_tag => plain.push(c),
+            _ => {}
+        }
+    }
+    plain
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 /// Checks the request before it's asked
@@ -217,11 +526,42 @@ fn validate(request: &MenuRequest) -> Result<(), String> {
     }
     for question in &request.questions {
         let needs_options = matches!(question.kind, QuestionKind::Select | QuestionKind::Multi);
-        if needs_options && question.options.is_empty() && !question.allow_text {
+        let selectable = question.options.iter().any(Choice::is_selectable);
+        if needs_options && !selectable && !question.allow_text {
             return Err(format!(
                 "{}has no items. Give them on stdin or as arguments, or use --text",
                 describe(question)
             ));
+        }
+        let choices = matches!(
+            question.kind,
+            QuestionKind::Select | QuestionKind::Multi | QuestionKind::Confirm
+        );
+        if question.buttons || request.form.is_some() {
+            let what = match request.form {
+                Some(_) => "in a form",
+                None => "with --buttons",
+            };
+            if !choices {
+                return Err(format!(
+                    "{}can't be {what}, only select, multi and confirm questions",
+                    describe(question)
+                ));
+            }
+            if question.allow_text {
+                return Err(format!("{}can't accept typed text {what}", describe(question)));
+            }
+        }
+        if question.actions.iter().any(Option::is_some) {
+            if question.kind == QuestionKind::Confirm {
+                return Err(format!("{}is a confirm, it can't have actions", describe(question)));
+            }
+            if question.buttons || request.form.is_some() {
+                return Err(format!(
+                    "{}can't have actions with buttons or in a form",
+                    describe(question)
+                ));
+            }
         }
     }
     Ok(())
@@ -241,21 +581,46 @@ fn describe(question: &Question) -> String {
 fn parse_json(text: &str) -> Result<MenuRequest, String> {
     let spec: Value =
         serde_json::from_str(text).map_err(|error| format!("invalid JSON: {error}"))?;
-    let (questions, timeout) = match &spec {
-        Value::Array(questions) => (questions, None),
+    let empty = Map::new();
+    let (questions, object) = match &spec {
+        Value::Array(questions) => (questions, &empty),
         Value::Object(object) => (
             object
                 .get("questions")
                 .and_then(Value::as_array)
                 .ok_or("the object needs a \"questions\" list")?,
-            object.get("timeout"),
+            object,
         ),
         _ => return Err("expected a list of questions".into()),
     };
+    let string = |field: &str| -> Result<String, String> {
+        match object.get(field) {
+            None | Some(Value::Null) => Ok(String::new()),
+            Some(Value::String(text)) => Ok(text.clone()),
+            Some(_) => Err(format!("\"{field}\" must be a string")),
+        }
+    };
+    let whole = |field: &str| -> Result<Option<u64>, String> {
+        match object.get(field) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => Ok(Some(
+                value
+                    .as_u64()
+                    .ok_or(format!("\"{field}\" must be a whole number"))?,
+            )),
+        }
+    };
 
-    let timeout = match timeout {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(value.as_u64().ok_or("\"timeout\" must be whole seconds")?),
+    let form = match object.get("form") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => None,
+        Some(Value::Bool(true)) => Some(Form {
+            prompt: string("prompt")?,
+            message: string("message")?,
+            submit: Some(string("submit")?)
+                .filter(|submit| !submit.is_empty())
+                .unwrap_or_else(|| "Done".into()),
+        }),
+        Some(_) => return Err("\"form\" must be true or false".into()),
     };
 
     let mut ids = Vec::new();
@@ -272,7 +637,12 @@ fn parse_json(text: &str) -> Result<MenuRequest, String> {
         })
         .collect::<Result<Vec<_>, String>>()?;
 
-    Ok(MenuRequest { questions, timeout })
+    Ok(MenuRequest {
+        questions,
+        timeout: whole("timeout")?,
+        lines: whole("lines")?.map(|lines| (lines as usize).max(1)),
+        form,
+    })
 }
 
 fn parse_json_question(index: usize, spec: &Value) -> Result<Question, String> {
@@ -301,21 +671,8 @@ fn parse_json_question(index: usize, spec: &Value) -> Result<Question, String> {
             .iter()
             .map(|option| match option {
                 Value::String(text) => Ok(Choice::parse(text)),
-                Value::Object(option) => {
-                    let text = |field| option.get(field).and_then(Value::as_str);
-                    let value = text("value").or(text("label"));
-                    let label = text("label").or(value);
-                    match (label, value) {
-                        (Some(label), Some(value)) => Ok(Choice {
-                            label: label.into(),
-                            value: value.into(),
-                        }),
-                        _ => Err(format!(
-                            "{} needs a \"label\" or a \"value\"",
-                            at("options")
-                        )),
-                    }
-                }
+                Value::Object(option) => json_option(option)
+                    .map_err(|error| format!("{}: {error}", at("options"))),
                 other => Ok(Choice::parse(&plain_text(other))),
             })
             .collect::<Result<_, _>>()?,
@@ -345,6 +702,48 @@ fn parse_json_question(index: usize, spec: &Value) -> Result<Question, String> {
         Some(value) => vec![plain_text(value)],
     };
 
+    let mut actions = Vec::new();
+    match object.get("actions") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(list)) => {
+            for (slot, action) in list.iter().enumerate() {
+                let action = match action {
+                    Value::String(label) => MenuAction {
+                        label: label.clone(),
+                        shortcut: None,
+                    },
+                    Value::Object(action) => {
+                        let text = |field| action.get(field).and_then(Value::as_str);
+                        MenuAction {
+                            label: text("label").unwrap_or_default().into(),
+                            shortcut: text("key")
+                                .map(Shortcut::parse)
+                                .transpose()
+                                .map_err(|error| format!("{}: {error}", at("actions")))?,
+                        }
+                    }
+                    _ => return Err(format!("{} must be strings or objects", at("actions"))),
+                };
+                if action.label.is_empty() && action.shortcut.is_none() {
+                    return Err(format!("{} need a \"label\" or a \"key\"", at("actions")));
+                }
+                set_action(&mut actions, slot, action)
+                    .map_err(|error| format!("{}: {error}", at("actions")))?;
+            }
+        }
+        Some(_) => return Err(format!("{} must be a list", at("actions"))),
+    }
+
+    let selected_row = match object.get("selected_row") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .ok_or(format!("{} must be a whole number", at("selected_row")))?
+                as usize,
+        ),
+    };
+
     let allow_text = boolean("text")?;
     // only Yes or No can answer it
     if kind == QuestionKind::Confirm && allow_text {
@@ -353,16 +752,56 @@ fn parse_json_question(index: usize, spec: &Value) -> Result<Question, String> {
     Ok(Question {
         id: string("id")?.unwrap_or_else(|| index.to_string()),
         prompt: string("prompt")?.unwrap_or_default(),
+        message: string("message")?.unwrap_or_default(),
+        image: string("image")?.filter(|image| !image.is_empty()),
         options: if kind == QuestionKind::Confirm {
-            vec![Choice::parse("Yes\tyes"), Choice::parse("No\tno")]
+            confirm_options()
         } else {
             options
         },
         kind,
         defaults,
+        selected_row,
         required: boolean("required")?,
         allow_text,
+        buttons: boolean("buttons")?,
+        actions,
     })
+}
+
+/// An option given as an object
+fn json_option(option: &Map<String, Value>) -> Result<Choice, String> {
+    let text = |field| option.get(field).and_then(Value::as_str);
+    if let Some(header) = text("header") {
+        return Ok(Choice {
+            label: header.into(),
+            value: header.into(),
+            header: true,
+            ..Default::default()
+        });
+    }
+    let value = text("value").or(text("label"));
+    let label = text("label").or(value);
+    let (Some(label), Some(value)) = (label, value) else {
+        return Err("an option needs a \"label\" or a \"value\"".into());
+    };
+    let mut choice = Choice {
+        label: label.into(),
+        value: value.into(),
+        ..Default::default()
+    };
+    for (key, field) in option {
+        let value = match field {
+            Value::String(text) => text.clone(),
+            Value::Bool(yes) => yes.to_string(),
+            Value::Null => continue,
+            other => other.to_string(),
+        };
+        if !matches!(key.as_str(), "label" | "value" | "display") {
+            choice.set(key, &value);
+        }
+    }
+    Ok(choice)
 }
 
 /// A JSON value as text, without the quotes of strings
@@ -375,40 +814,80 @@ fn plain_text(value: &Value) -> String {
 
 /// What `vonalc menu` prints, and its exit code
 pub fn format_reply(args: &MenuArgs, reply: MenuReply) -> PluginOutput {
-    let answers = match reply {
-        MenuReply::Answered(answers) => answers,
+    let (answers, action, query) = match reply {
+        MenuReply::Answered {
+            answers,
+            action,
+            query,
+        } => (answers, action, query),
         MenuReply::Cancelled | MenuReply::TimedOut => return PluginOutput::cancelled(),
     };
+    let exit_code = action.map_or(0, |action| ACTION_EXIT_CODE + action as u8);
 
     if args.json {
         let mut object = Map::new();
         for (question, answer) in args.request.questions.iter().zip(answers) {
             object.insert(question.id.clone(), json_answer(question.kind, answer));
         }
-        return PluginOutput::stdout(format!("{}\n", Value::Object(object)));
+        return PluginOutput {
+            stdout: format!("{}\n", Value::Object(object)),
+            exit_code,
+            ..Default::default()
+        };
     }
 
+    // --index is only for items, --format for typed text too
+    let (format, text_format) = match (&args.format, args.index) {
+        (Some(format), _) => (format.as_str(), format.as_str()),
+        (None, true) => ("i", "s"),
+        (None, false) => ("s", "s"),
+    };
     match answers.into_iter().next() {
         Some(AnswerValue::Bool(true)) => PluginOutput::exit(0),
         Some(AnswerValue::Bool(false)) | None => PluginOutput::cancelled(),
-        Some(answer) => PluginOutput::stdout(text_answer(answer, args.index)),
+        Some(answer) => PluginOutput {
+            stdout: text_answer(answer, format, text_format, &query),
+            exit_code,
+            ..Default::default()
+        },
     }
 }
 
-fn text_answer(answer: AnswerValue, index: bool) -> String {
+fn text_answer(answer: AnswerValue, format: &str, text_format: &str, query: &str) -> String {
+    let typed = |value: &str| format!("{}\n", format_pick(text_format, value, None, query));
     match answer {
         AnswerValue::Picked(picks) => picks
             .into_iter()
-            .map(|pick| match (index, pick.index) {
-                (true, Some(index)) => format!("{index}\n"),
-                (true, None) => "-1\n".into(),
-                (false, _) => format!("{}\n", pick.value),
-            })
+            .map(|pick| format!("{}\n", format_pick(format, &pick.value, pick.index, query)))
             .collect(),
-        AnswerValue::Text(text) => format!("{text}\n"),
-        AnswerValue::Number(number) => format!("{}\n", json_number(number)),
-        AnswerValue::Bool(yes) => format!("{}\n", if yes { "yes" } else { "no" }),
+        AnswerValue::Text(text) => typed(&text),
+        AnswerValue::Number(number) => typed(&json_number(number).to_string()),
+        AnswerValue::Bool(yes) => typed(if yes { "yes" } else { "no" }),
     }
+}
+
+/// Like rofi's -format: `s` the value, `i` the index (-1 for typed text),
+/// `d` the index from 1 (0 for typed text), `q` the value quoted, `f` the
+/// typed text, `F` that quoted. The rest is printed as it is.
+fn format_pick(format: &str, value: &str, index: Option<usize>, query: &str) -> String {
+    let mut line = String::new();
+    for c in format.chars() {
+        match c {
+            's' | 'p' => line.push_str(value),
+            'i' => line.push_str(&index.map_or("-1".into(), |i| i.to_string())),
+            'd' => line.push_str(&index.map_or("0".into(), |i| (i + 1).to_string())),
+            'q' => line.push_str(&shell_quote(value)),
+            'f' => line.push_str(query),
+            'F' => line.push_str(&shell_quote(query)),
+            c => line.push(c),
+        }
+    }
+    line
+}
+
+/// `'text'`, for the shell
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 fn json_answer(kind: QuestionKind, answer: AnswerValue) -> Value {
@@ -533,7 +1012,7 @@ mod tests {
 
         // items on stdin make it a select which accepts typed text
         let mut args = menu(&["--text"]);
-        add_stdin_items(&mut args, "a\r\n\nb\n");
+        add_stdin_items(&mut args, "a\r\n\nb\n").unwrap();
         let question = &args.request.questions[0];
         assert_eq!(question.kind, QuestionKind::Select);
         assert_eq!(question.options, [Choice::parse("a"), Choice::parse("b")]);
@@ -648,7 +1127,7 @@ mod tests {
     #[test]
     fn simple_answers() {
         let args = menu(&["--multi"]);
-        let reply = MenuReply::Answered(vec![AnswerValue::Picked(vec![
+        let reply = MenuReply::answered(vec![AnswerValue::Picked(vec![
             pick(Some(0), "red"),
             pick(None, "pink"),
         ])]);
@@ -656,20 +1135,20 @@ mod tests {
         let args = menu(&["--multi", "--index"]);
         assert_eq!(format_reply(&args, reply).stdout, "0\n-1\n");
 
-        let text = MenuReply::Answered(vec![AnswerValue::Text("hi there".into())]);
+        let text = MenuReply::answered(vec![AnswerValue::Text("hi there".into())]);
         assert_eq!(format_reply(&args, text).stdout, "hi there\n");
-        let number = MenuReply::Answered(vec![AnswerValue::Number(2.5)]);
+        let number = MenuReply::answered(vec![AnswerValue::Number(2.5)]);
         assert_eq!(format_reply(&args, number).stdout, "2.5\n");
-        let number = MenuReply::Answered(vec![AnswerValue::Number(3.0)]);
+        let number = MenuReply::answered(vec![AnswerValue::Number(3.0)]);
         assert_eq!(format_reply(&args, number).stdout, "3\n");
     }
 
     #[test]
     fn exit_codes() {
         let args = menu(&["--confirm", "Sure?"]);
-        let yes = format_reply(&args, MenuReply::Answered(vec![AnswerValue::Bool(true)]));
+        let yes = format_reply(&args, MenuReply::answered(vec![AnswerValue::Bool(true)]));
         assert_eq!((yes.stdout.as_str(), yes.exit_code), ("", 0));
-        let no = format_reply(&args, MenuReply::Answered(vec![AnswerValue::Bool(false)]));
+        let no = format_reply(&args, MenuReply::answered(vec![AnswerValue::Bool(false)]));
         assert_eq!(no.exit_code, 1);
         assert_eq!(
             format_reply(&args, MenuReply::Cancelled),
@@ -692,7 +1171,7 @@ mod tests {
                 {"id": "none", "type": "multi", "options": ["x"]}]"#,
         )
         .unwrap();
-        let reply = MenuReply::Answered(vec![
+        let reply = MenuReply::answered(vec![
             AnswerValue::Picked(vec![pick(Some(0), "red")]),
             AnswerValue::Picked(vec![pick(Some(0), "x"), pick(None, "z")]),
             AnswerValue::Text("Bob \"B\"".into()),
@@ -706,5 +1185,279 @@ mod tests {
             output.stdout,
             "{\"color\":\"red\",\"tags\":[\"x\",\"z\"],\"name\":\"Bob \\\"B\\\"\",\"ok\":false,\"n\":42,\"none\":[]}\n"
         );
+    }
+
+    fn parsed(args: &[&str], stdin: &str) -> MenuArgs {
+        match parse(args, Some(stdin)) {
+            Ok(Parsed::Menu(menu)) => menu,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn looks() {
+        let menu = menu(&[
+            "--message", "Pick one", "--image", "~/a.png", "--buttons", "--lines", "4",
+            "--markup", "--separator", "|", "--selected-row", "2", "--active", "0,2", "--urgent=-1",
+        ]);
+        let question = &menu.request.questions[0];
+        assert_eq!(question.message, "Pick one");
+        assert_eq!(question.image.as_deref(), Some("~/a.png"));
+        assert!(question.buttons);
+        assert_eq!(question.selected_row, Some(2));
+        assert_eq!(menu.request.lines, Some(4));
+        assert!(menu.markup);
+        assert_eq!(menu.separator.as_deref(), Some("|"));
+        assert_eq!(menu.active, [Rows::parse("0,2").unwrap()]);
+        assert_eq!(menu.urgent, [Rows::parse("-1").unwrap()]);
+        assert!(parse_args(&["--lines", "many"]).is_err());
+        assert!(parse_args(&["--active", "x"]).is_err());
+    }
+
+    #[test]
+    fn rofi_options() {
+        let menu = menu(&[
+            "-dmenu", "-i", "-p", "Run", "-mesg", "Hi", "-a", "1", "-u", "0", "-l", "3",
+            "-sep", ",", "-format", "i s", "-selected-row", "1", "-select", "b",
+            "-multi-select", "-markup-rows", "-no-custom", "-only-match", "-theme-str",
+            "window { width: 50%; }", "-kb-custom-2", "Alt+2",
+        ]);
+        let question = &menu.request.questions[0];
+        assert_eq!(question.prompt, "Run");
+        assert_eq!(question.message, "Hi");
+        assert_eq!(question.kind, QuestionKind::Multi);
+        assert_eq!(question.defaults, ["b"]);
+        assert_eq!(question.selected_row, Some(1));
+        assert_eq!(menu.request.lines, Some(3));
+        assert_eq!(menu.format.as_deref(), Some("i s"));
+        assert_eq!(menu.separator.as_deref(), Some(","));
+        assert!(menu.markup);
+        // -kb-custom-2 is the second action: exit code 11
+        assert_eq!(question.actions.len(), 2);
+        assert!(question.actions[0].is_none());
+        let action = question.actions[1].as_ref().unwrap();
+        assert_eq!(action.label, "");
+        assert_eq!(action.shortcut, Some(Shortcut::parse("Alt+2").unwrap()));
+        assert_eq!(super::tests::question(&["-password"]).kind, QuestionKind::Password);
+
+        assert!(parse_args(&["-kb-custom-0", "Alt+1"]).is_err());
+        assert!(parse_args(&["-kb-custom-20", "Alt+1"]).is_err());
+        assert!(parse_args(&["-kb-custom-1", "Hyper+1"]).is_err());
+        assert!(parse_args(&["-theme-str"]).is_err());
+        assert!(parse_args(&["-nope"]).is_err());
+    }
+
+    #[test]
+    fn actions() {
+        let question = question(&["--action", "Delete=Alt+d", "--action=Edit", "--action", "=Ctrl+Return"]);
+        let actions: Vec<_> = question
+            .actions
+            .iter()
+            .map(|action| {
+                let action = action.as_ref().unwrap();
+                (action.label.as_str(), action.shortcut.map(|s| s.to_string()))
+            })
+            .collect();
+        assert_eq!(
+            actions,
+            [
+                ("Delete", Some("Alt+d".to_string())),
+                ("Edit", None),
+                ("", Some("Ctrl+Enter".to_string())),
+            ]
+        );
+        assert!(parse_args(&["--action", "Delete=d"]).is_err());
+        assert!(parse_args(&["--action", "="]).is_err());
+        let too_many: Vec<&str> = (0..20).flat_map(|_| ["--action", "x"]).collect();
+        assert!(parse_args(&too_many).is_err());
+
+        // a confirm or buttons can't have actions
+        let confirm = parse(&["--confirm", "Sure?", "--action", "x"], None);
+        assert!(confirm.unwrap_err().contains("confirm"));
+        assert!(parse(&["--buttons", "--action", "x", "a"], None).is_err());
+        assert!(parse(&["--action", "x", "a"], None).is_ok());
+    }
+
+    #[test]
+    fn rows_like_rofi() {
+        let rows = |text: &str, count| {
+            let rows = Rows::parse(text).unwrap();
+            (0..count).filter(|&i| rows.contains(i, count)).collect::<Vec<_>>()
+        };
+        assert_eq!(rows("5", 10), [5]);
+        assert_eq!(rows("-1", 10), [9]);
+        assert_eq!(rows("-2", 10), [8]);
+        assert_eq!(rows("-3:", 10), [7, 8, 9]);
+        assert_eq!(rows("7:9", 10), [7, 8]);
+        assert_eq!(rows(":2", 10), [0, 1]);
+        assert_eq!(rows("7-9", 10), [7, 8, 9]);
+        assert_eq!(rows("2,0,-9", 10), [0, 1, 2]);
+        assert_eq!(rows("12", 10), Vec::<usize>::new());
+        assert!(Rows::parse("").is_err());
+        assert!(Rows::parse("a").is_err());
+        assert!(Rows::parse("1:b").is_err());
+    }
+
+    #[test]
+    fn stdin_items_with_rofi_lines() {
+        let menu = parsed(
+            &["-a", "0"],
+            "\0prompt\x1fWhere?\n\0message\x1fPick a folder\n\0urgent\x1f1\n\0no-custom\x1ftrue\n\
+             Home\0icon\x1fuser-home\n<b>Music</b> &amp; more\0icon\x1ffolder-music\n",
+        );
+        let question = &menu.request.questions[0];
+        assert_eq!(question.prompt, "Where?");
+        assert_eq!(question.message, "Pick a folder");
+        assert_eq!(question.options.len(), 2);
+        assert_eq!(question.options[0].icon.as_deref(), Some("user-home"));
+        assert!(question.options[0].active && !question.options[0].urgent);
+        assert!(question.options[1].urgent);
+        // without --markup the markup is shown as it is
+        assert_eq!(question.options[1].label, "<b>Music</b> &amp; more");
+
+        let menu = parsed(&["--markup"], "<b>Music</b> &amp; <i>more</i>\n");
+        assert_eq!(menu.request.questions[0].options[0].label, "Music & more");
+        let menu = parsed(&["-sep", "|"], "a|b\tB|c\n");
+        let values: Vec<_> = menu.request.questions[0].options.iter().map(|o| o.value.as_str()).collect();
+        assert_eq!(values, ["a", "B", "c"]);
+
+        // only titles: nothing to pick
+        assert!(parse(&[], Some("Title\0header\x1ftrue\n")).is_err());
+        assert!(parse(&[], Some("\0prompt\x1fx\n")).is_err());
+        assert!(parse(&[], Some("\0active\x1fnope\na\n")).is_err());
+    }
+
+    #[test]
+    fn strips_markup() {
+        assert_eq!(strip_markup("<span color='red'>a</span> &lt;b&gt;"), "a <b>");
+        assert_eq!(strip_markup("plain"), "plain");
+    }
+
+    #[test]
+    fn formats_like_rofi() {
+        assert_eq!(format_pick("s", "it's", Some(2), "q"), "it's");
+        assert_eq!(format_pick("i:d", "x", Some(2), ""), "2:3");
+        assert_eq!(format_pick("i:d", "x", None, ""), "-1:0");
+        assert_eq!(format_pick("q", "it's", None, ""), r"'it'\''s'");
+        assert_eq!(format_pick("f|F", "x", None, "a b"), "a b|'a b'");
+
+        let args = menu(&["--format", "d s"]);
+        let reply = MenuReply::answered(vec![AnswerValue::Picked(vec![pick(Some(0), "red")])]);
+        assert_eq!(format_reply(&args, reply).stdout, "1 red\n");
+        let typed = MenuReply::answered(vec![AnswerValue::Text("hi".into())]);
+        assert_eq!(format_reply(&args, typed).stdout, "0 hi\n");
+    }
+
+    #[test]
+    fn actions_exit_with_their_code() {
+        let args = menu(&["--action", "Delete", "a"]);
+        let reply = MenuReply::Answered {
+            answers: vec![AnswerValue::Picked(vec![pick(Some(0), "a")])],
+            action: Some(3),
+            query: String::new(),
+        };
+        let output = format_reply(&args, reply.clone());
+        assert_eq!((output.stdout.as_str(), output.exit_code), ("a\n", 13));
+
+        let mut args = menu(&["--json"]);
+        args.request = parse_json(r#"[{"id": "f", "options": ["a"], "actions": ["Delete"]}]"#).unwrap();
+        let output = format_reply(&args, reply);
+        assert_eq!((output.stdout.as_str(), output.exit_code), ("{\"f\":\"a\"}\n", 13));
+    }
+
+    #[test]
+    fn json_looks() {
+        let request = parse_json(
+            r#"{"lines": 5, "questions": [{
+                "id": "dir", "message": "Where?", "image": "folder", "selected_row": 2,
+                "actions": ["Edit", {"label": "Delete", "key": "Alt+d"}, {"key": "F2"}],
+                "options": [
+                    {"header": "Places"},
+                    {"label": "Home", "value": "~", "icon": "user-home", "description": "your files",
+                     "meta": "house", "active": true, "urgent": false, "permanent": true},
+                    {"label": "Trash", "nonselectable": true},
+                    "Music\u0000icon\u001ffolder-music"
+                ]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(request.lines, Some(5));
+        assert!(request.form.is_none());
+        let question = &request.questions[0];
+        assert_eq!(question.message, "Where?");
+        assert_eq!(question.image.as_deref(), Some("folder"));
+        assert_eq!(question.selected_row, Some(2));
+        assert_eq!(question.actions.len(), 3);
+        assert_eq!(question.actions[0].as_ref().unwrap().label, "Edit");
+        assert_eq!(question.actions[2].as_ref().unwrap().shortcut.unwrap().key, egui::Key::F2);
+        let [places, home, trash, music] = question.options.as_slice() else {
+            panic!("expected 4 options");
+        };
+        assert!(places.header && places.label == "Places");
+        assert_eq!((home.label.as_str(), home.value.as_str()), ("Home", "~"));
+        assert_eq!(home.icon.as_deref(), Some("user-home"));
+        assert_eq!(home.description, "your files");
+        assert_eq!(home.meta, "house");
+        assert!(home.active && !home.urgent && home.permanent);
+        assert!(trash.nonselectable);
+        assert_eq!(music.icon.as_deref(), Some("folder-music"));
+
+        assert!(parse_json(r#"[{"options": ["a"], "actions": [{"key": "d"}]}]"#).is_err());
+        assert!(parse_json(r#"[{"options": ["a"], "actions": [{}]}]"#).is_err());
+        assert!(parse_json(r#"[{"options": [{"icon": "x"}]}]"#).is_err());
+        assert!(parse_json(r#"[{"selected_row": "first"}]"#).is_err());
+        assert!(parse_json(r#"{"lines": -1, "questions": []}"#).is_err());
+    }
+
+    #[test]
+    fn json_forms() {
+        let request = parse_json(
+            r#"{"form": true, "prompt": "Image", "message": "Its settings", "submit": "Save",
+                "questions": [
+                  {"id": "theme", "prompt": "Theme", "options": ["Dark", "Light"], "default": "Light"},
+                  {"id": "show", "prompt": "Show", "type": "multi", "options": ["Title", "Grid"]},
+                  {"id": "png", "prompt": "PNG", "type": "confirm"}
+                ]}"#,
+        )
+        .unwrap();
+        let form = request.form.as_ref().unwrap();
+        assert_eq!((form.prompt.as_str(), form.message.as_str(), form.submit.as_str()), ("Image", "Its settings", "Save"));
+        assert!(validate(&request).is_ok());
+        let plain = parse_json(r#"{"form": true, "questions": [{"options": ["a"]}]}"#).unwrap();
+        assert_eq!(plain.form.unwrap().submit, "Done");
+
+        // a form has only buttons
+        let text = parse_json(r#"{"form": true, "questions": [{"id": "name"}]}"#).unwrap();
+        assert!(validate(&text).unwrap_err().contains("in a form"));
+        let typed = parse_json(r#"{"form": true, "questions": [{"options": ["a"], "text": true}]}"#).unwrap();
+        assert!(validate(&typed).is_err());
+        let acts = parse_json(r#"{"form": true, "questions": [{"options": ["a"], "actions": ["x"]}]}"#).unwrap();
+        assert!(validate(&acts).is_err());
+        assert!(parse_json(r#"{"form": 1, "questions": []}"#).is_err());
+        // buttons too
+        let buttons = parse_json(r#"[{"type": "number", "buttons": true}]"#).unwrap();
+        assert!(validate(&buttons).unwrap_err().contains("with --buttons"));
+    }
+
+    #[test]
+    fn json_takes_only_the_request_options() {
+        for args in [&["--json", "--message", "x"][..], &["--json", "--index"], &["--json", "-a", "1"]] {
+            assert!(parse_args(args).is_err(), "{args:?}");
+        }
+        assert!(parse_args(&["--json", "--lines", "3", "--timeout", "2"]).is_ok());
+        let Ok(Parsed::Menu(menu)) = parse(&["--json", "--lines=3"], Some(r#"{"lines": 7, "questions": [{"id": "a"}]}"#)) else {
+            panic!("expected a menu");
+        };
+        assert_eq!(menu.request.lines, Some(7));
+    }
+
+    #[test]
+    fn help_shows_every_option() {
+        for option in [
+            "--message", "--image", "--active", "--urgent", "--buttons", "--lines", "--markup",
+            "--separator", "--action", "--format", "--selected-row", "-kb-custom-1", "icon",
+            "description", "nonselectable", "header", "permanent", "\"form\"", "10-28",
+        ] {
+            assert!(USAGE.contains(option), "{option}");
+        }
     }
 }
