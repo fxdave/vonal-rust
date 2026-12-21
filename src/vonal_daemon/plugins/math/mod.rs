@@ -13,7 +13,7 @@ use std::{
 use super::{Plugin, PluginContext};
 use crate::{
     config::{ConfigBuilder, ConfigError},
-    theme::list::{List, ListState, ListUi, RowUi},
+    theme::list::{section_title, List, ListState, ListUi, RowUi},
     utils::{clipboard::copy_to_clipboard, screenshot::ImageTarget},
 };
 
@@ -649,16 +649,6 @@ fn formula_section(
 
 /// Between the formula and the graph, in points
 const SECTION_GAP: f32 = 14.0;
-
-/// Like "Formula" above a part of the analysis
-fn section_title(ui: &mut Ui, title: &str) {
-    ui.label(
-        RichText::new(title)
-            .size(15.0)
-            .strong()
-            .color(Color32::from_gray(170)),
-    );
-}
 
 /// The title of a row of buttons, as wide in every row, so the buttons line up
 fn row_title(row: &mut RowUi, title: &str) {

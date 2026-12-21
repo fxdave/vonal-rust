@@ -36,9 +36,14 @@ const MIN_WIDTH: f32 = 38.0;
 impl<'a> RowUi<'a> {
     /// The name of the setting of a row, before its control
     pub fn setting_label(&mut self, text: &str) {
+        self.setting_label_with_width(text, LABEL_WIDTH);
+    }
+
+    /// Like `setting_label`, for labels longer than `LABEL_WIDTH`
+    pub fn setting_label_with_width(&mut self, text: &str, width: f32) {
         let (rect, _) = self
             .ui
-            .allocate_exact_size(vec2(LABEL_WIDTH, CONTROL_HEIGHT), Sense::hover());
+            .allocate_exact_size(vec2(width, CONTROL_HEIGHT), Sense::hover());
         self.ui.painter().text(
             rect.left_center(),
             Align2::LEFT_CENTER,
