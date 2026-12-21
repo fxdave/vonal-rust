@@ -54,6 +54,11 @@ impl ConfigBuilder {
         })
     }
 
+    /// Reads an entry without creating it, e.g. to support a deprecated entry.
+    pub fn get<T: FromConfig>(&self, name: &str) -> Option<T> {
+        self.config.get(name).and_then(T::from_config)
+    }
+
     pub fn group(
         &mut self,
         name: &'static str,

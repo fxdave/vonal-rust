@@ -7,6 +7,7 @@ use std::{
     fmt::Display,
     io::{BufRead, BufReader, Write},
     process::{Command, Output, Stdio},
+    sync::{Arc, Mutex, MutexGuard},
     thread,
     time::Duration,
 };
@@ -39,17 +40,27 @@ enum Secret {
     Otp,
 }
 
+/// The default of the deprecated `command_type_password`, which is in every config file
+/// that was saved by an older version. Only a customized value is used.
+const LEGACY_DEFAULT_TYPE_PASSWORD_COMMAND: &str = r#"pass show {name} \
+| { IFS= read -r pass; printf %s "$pass"; } \
+| xdotool type --clearmodifiers --file -"#;
+
 struct MessageState {
     message: String,
     query: String,
 }
 
+type Job = Box<dyn FnOnce() -> Result<(), Box<dyn Error>> + Send>;
+
 #[derive(Default)]
 pub struct Pass {
-    message: Option<MessageState>,
+    /// Shared with the background jobs, which put their results here
+    message: Arc<Mutex<Option<MessageState>>>,
     config_command_list_passwords: String,
     config_command_copy_password: String,
     config_command_show_password: String,
+    config_command_legacy_type_password: Option<String>,
     config_command_copy_otp: String,
     config_command_show_otp: String,
     config_command_generate_password: String,
@@ -87,15 +98,8 @@ impl Pass {
         Ok(passwords)
     }
 
-    /// The name is passed as an environment variable, so it can't inject shell code.
-    /// Old configs with `{name}` are still supported.
     fn create_command(&self, command: &str, name: &str) -> Command {
-        let mut process = Command::new("bash");
-        process
-            .arg("-c")
-            .arg(command.replace("{name}", r#""$PASSWORD_NAME""#))
-            .env("PASSWORD_NAME", name);
-        process
+        create_command(command, name)
     }
 
     fn copy_command(&self, secret: Secret) -> &str {
@@ -123,12 +127,23 @@ impl Pass {
         });
     }
 
-    fn run_bash(&self, command: &str, name: &str) -> Result<(), Box<dyn Error>> {
-        let output = self.create_command(command, name).output()?;
-        check_output(&output)
-    }
-
     fn type_secret(&self, secret: Secret, name: &str, is_wayland: bool) {
+        if let (Secret::Password, Some(legacy)) = (secret, &self.config_command_legacy_type_password)
+        {
+            let mut command = self.create_command(legacy, name);
+            thread::spawn(move || {
+                thread::sleep(TYPE_PASSWORD_DELAY);
+                let result = command
+                    .output()
+                    .map_err(Into::into)
+                    .and_then(|output| check_output(&output));
+                if let Err(error) = result {
+                    notify(&error.to_string());
+                }
+            });
+            return;
+        }
+
         let mut command = self.create_command(self.show_command(secret), name);
         thread::spawn(move || {
             if let Err(error) = type_first_line(&mut command, is_wayland) {
@@ -137,25 +152,25 @@ impl Pass {
         });
     }
 
-    fn generate_password(&self, name: &str) -> Result<(), Box<dyn Error>> {
-        self.run_bash(&self.config_command_generate_password, name)
-    }
-
-    fn add_password_manually(&self, name: &str, password: &str) -> Result<(), Box<dyn Error>> {
-        let mut child = self
-            .create_command(&self.config_command_manual_add_password, name)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let child_stdin = child.stdin.as_mut().unwrap();
-        child_stdin.write_all(password.as_bytes())?;
-        let output = child.wait_with_output()?;
-        check_output(&output)
-    }
-
-    fn delete_password(&self, name: &str) -> Result<(), Box<dyn Error>> {
-        self.run_bash(&self.config_command_delete_password, name)
+    /// Runs `job` in the background and shows its result as the message of `query`.
+    /// `pass` can be slow, e.g. when it runs git hooks, and the event loop must not wait for it.
+    fn run_job(&self, egui_ctx: &egui::Context, query: &str, success: &str, job: Job) {
+        self.add_message(query.to_owned(), "Working...".into());
+        let message = self.message.clone();
+        let egui_ctx = egui_ctx.clone();
+        let query = query.to_owned();
+        let success = success.to_owned();
+        thread::spawn(move || {
+            let text = match job() {
+                Ok(()) => success,
+                Err(error) => error.to_string(),
+            };
+            *lock(&message) = Some(MessageState {
+                message: text,
+                query,
+            });
+            egui_ctx.request_repaint();
+        });
     }
 
     fn render_copy_button(
@@ -206,8 +221,14 @@ impl Pass {
                 self.add_message(query.to_owned(), "Please remove the password first.".into());
                 return Ok(());
             }
-            self.generate_password(password_name)?;
-            self.add_message(query.to_owned(), "Password is added successfully!".into());
+            let mut command =
+                self.create_command(&self.config_command_generate_password, password_name);
+            self.run_job(
+                rui.ui.ctx(),
+                query,
+                "Password is added successfully!",
+                Box::new(move || check_output(&command.output()?)),
+            );
         }
         Ok(())
     }
@@ -219,8 +240,14 @@ impl Pass {
         query: &str,
     ) -> Result<(), Box<dyn Error>> {
         if rui.primary_action("delete").activated {
-            self.delete_password(password_name)?;
-            self.add_message(query.to_owned(), "Password is deleted successfully!".into());
+            let mut command =
+                self.create_command(&self.config_command_delete_password, password_name);
+            self.run_job(
+                rui.ui.ctx(),
+                query,
+                "Password is deleted successfully!",
+                Box::new(move || check_output(&command.output()?)),
+            );
         }
         Ok(())
     }
@@ -241,28 +268,30 @@ impl Pass {
                 self.add_message(query.to_owned(), "Please remove the password first.".into());
                 return Ok(());
             }
-            self.add_password_manually(password_name, password)?;
-            self.add_message(query.to_owned(), "Password is added successfully!".into());
+            let mut command =
+                self.create_command(&self.config_command_manual_add_password, password_name);
+            let password = password.to_owned();
+            self.run_job(
+                rui.ui.ctx(),
+                query,
+                "Password is added successfully!",
+                Box::new(move || run_with_stdin(&mut command, &password)),
+            );
         }
         Ok(())
     }
 
-    fn add_message(&mut self, query: String, message: String) {
-        self.message = Some(MessageState { message, query })
+    fn add_message(&self, query: String, message: String) {
+        *lock(&self.message) = Some(MessageState { message, query })
     }
 
     fn render_message(&mut self, ui: &mut egui::Ui, query: &str) {
-        let should_clear_message = if let Some(message) = &self.message {
-            message.query != query
-        } else {
-            false
-        };
-
-        if should_clear_message {
-            self.message = None;
+        let mut message = lock(&self.message);
+        if message.as_ref().is_some_and(|message| message.query != query) {
+            *message = None;
         }
 
-        if let Some(message) = &self.message {
+        if let Some(message) = message.as_ref() {
             ui.label(&message.message);
             ui.label("");
         }
@@ -415,6 +444,9 @@ impl Plugin for Pass {
                 builder.get_or_create("command_copy_otp", DEFAULT_COPY_OTP_COMMAND.into())?;
             self.config_command_show_otp =
                 builder.get_or_create("command_show_otp", DEFAULT_SHOW_OTP_COMMAND.into())?;
+            self.config_command_legacy_type_password = builder
+                .get::<String>("command_type_password")
+                .filter(|command| !is_legacy_default_type_command(command));
             self.config_command_generate_password = builder.get_or_create(
                 "command_generate_password",
                 DEFAULT_GENERATE_PASSWORD_COMMAND.trim_start().into(),
@@ -497,6 +529,40 @@ fn type_first_line(show: &mut Command, is_wayland: bool) -> Result<(), Box<dyn E
     check_output(&child.wait_with_output()?)
 }
 
+/// The name is passed as an environment variable, so it can't inject shell code.
+/// Old configs with `{name}` are still supported, also when they quoted it.
+fn create_command(command: &str, name: &str) -> Command {
+    let command = command
+        .replace("'{name}'", "{name}")
+        .replace("\"{name}\"", "{name}")
+        .replace("{name}", r#""$PASSWORD_NAME""#);
+    let mut process = Command::new("bash");
+    process.arg("-c").arg(command).env("PASSWORD_NAME", name);
+    process
+}
+
+fn run_with_stdin(command: &mut Command, input: &str) -> Result<(), Box<dyn Error>> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input.as_bytes())?;
+    }
+    check_output(&child.wait_with_output()?)
+}
+
+/// A panicked background job must not take the message, and the plugin, with it.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn is_legacy_default_type_command(command: &str) -> bool {
+    let normalize = |command: &str| command.split_whitespace().collect::<Vec<_>>().join(" ");
+    normalize(command) == normalize(LEGACY_DEFAULT_TYPE_PASSWORD_COMMAND)
+}
+
 fn check_output(output: &Output) -> Result<(), Box<dyn Error>> {
     if output.status.success() {
         return Ok(());
@@ -556,5 +622,34 @@ mod tests {
         let message = copy_first_line(&mut bash("sleep 5 & echo Copied")).unwrap();
         assert_eq!(message.as_deref(), Some("Copied"));
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    fn run_name_command(command: &str, name: &str) -> String {
+        let output = create_command(&format!("printf '%s\\n' {command}"), name)
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[test]
+    fn name_cannot_inject_shell_code() {
+        let name = "x;echo injected";
+        assert_eq!(run_name_command(r#""$PASSWORD_NAME""#, name), "x;echo injected\n");
+        assert_eq!(run_name_command("{name}", name), "x;echo injected\n");
+    }
+
+    #[test]
+    fn old_quoted_name_placeholders_still_work() {
+        let name = "my mail";
+        assert_eq!(run_name_command("'{name}'", name), "my mail\n");
+        assert_eq!(run_name_command("\"{name}\"", name), "my mail\n");
+    }
+
+    #[test]
+    fn only_a_customized_legacy_type_command_is_used() {
+        // as an old version saved it to the config file
+        let saved = "pass show {name} \\\n| { IFS= read -r pass; printf %s \"$pass\"; } \\\n| xdotool type --clearmodifiers --file -\n";
+        assert!(is_legacy_default_type_command(saved));
+        assert!(!is_legacy_default_type_command("pass show {name} | head -1 | ydotool type --file -"));
     }
 }
