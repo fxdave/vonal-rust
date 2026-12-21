@@ -980,6 +980,8 @@ mod tests {
         };
         let start = pos2(200.0, 150.0);
         assert!(frame(&mut math, vec![Event::PointerMoved(start)]).is_none());
+        let preview = math.image_mode.as_ref().unwrap().preview_rect;
+        assert!(preview.contains(start));
         let before = math.image_mode.as_ref().unwrap().camera();
         frame(&mut math, vec![button(start, true)]);
         // to the left: the view goes right
@@ -996,5 +998,77 @@ mod tests {
             Some(Job::Graph { region, .. }) => assert!(region[1] > 11.0),
             _ => panic!("no new samples for the moved image"),
         }
+    }
+
+    #[test]
+    fn dragging_the_corner_gives_a_custom_shape() {
+        use image::Shape;
+        let ctx = egui::Context::default();
+        let mut math = Math::new();
+        math.config_graph.height = 300.0;
+        let result = GraphResult {
+            equation: Equation::parse("x**2 + y**2 == 4").unwrap(),
+            graphs: vec![Graph::default()],
+            region: [-3.0, 3.0, -3.0, 3.0],
+            home: [-3.0, 3.0, -3.0, 3.0],
+            error: None,
+            is_new: false,
+            formulas: None,
+        };
+        let view = GraphView {
+            rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 300.0)),
+            bounds: PlotBounds::from_min_max([-3.0, -3.0], [3.0, 3.0]),
+            keep_aspect: true,
+        };
+        math.image_mode = Some(ImageMode::new(
+            result.graphs.clone(),
+            result.region,
+            view,
+            String::new(),
+            ImageSettings::default(),
+        ));
+        let mut frame = |math: &mut Math, events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    math.show_graph(ui, &result);
+                });
+            });
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(&mut math, vec![]);
+        let mode = math.image_mode.as_ref().unwrap();
+        let (before, camera) = (mode.preview_rect, mode.camera());
+        let corner = before.max - vec2(2.0, 2.0);
+        frame(&mut math, vec![Event::PointerMoved(corner)]);
+        frame(&mut math, vec![button(corner, true)]);
+        // narrower: about square
+        let to = pos2(before.min.x + before.height(), corner.y);
+        for x in [corner.x - 10.0, (corner.x + to.x) / 2.0, to.x] {
+            frame(&mut math, vec![Event::PointerMoved(pos2(x, to.y))]);
+        }
+        frame(&mut math, vec![button(to, false)]);
+        frame(&mut math, vec![]);
+        let mode = math.image_mode.as_ref().unwrap();
+        match mode.settings.shape {
+            Shape::Custom(aspect) => assert!((aspect - 1.0).abs() < 0.05, "{aspect}"),
+            shape => panic!("not custom: {shape:?}"),
+        }
+        let [width, height] = mode.size();
+        assert!((width as i32 - height as i32).abs() < 100, "{width}x{height}");
+        assert!(mode.preview_rect.width() < before.width() * 0.7);
+        // the corner isn't a drag of the image, and the scale stays 1:1
+        assert_eq!(mode.camera().center, camera.center);
+        let [ux, uy] = mode.camera().units_per_point;
+        assert_eq!(ux, uy);
     }
 }
