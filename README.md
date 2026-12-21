@@ -96,25 +96,63 @@ A configurable password manager plugin. It works with every password managers, h
 
 ## menu_plugin
 
-A menu for scripts, like `dmenu` or `zenity`: `vonalc menu` asks the user in the window and prints the answer.
+A menu for scripts, like `dmenu`, `rofi -dmenu` or `zenity`: `vonalc menu` asks the user in the window and prints the answer. A plain menu looks like the results of any plugin; icons, descriptions, sections, colors, actions, buttons and forms are optional.
+
+![Menu](./docs/menu-plugin.png)
+
   - trigger: `vonalc menu [OPTIONS] [ITEM ...]`, items are arguments, or lines of stdin when there are none or `-` is given, `label<TAB>value` shows the label and prints the value
   - shortcuts:
     - typing filters, Enter or click picks, Up, Down, Escape clears the query, then cancels
+    - Left and Right go to the buttons of an item, like the launcher's
     - `--multi`: Enter toggles, Ctrl+Enter is done
     - `--json`: Alt+Left goes back
-  - options: `--prompt TEXT`, `--multi`, `--text` (typed text is accepted too; it reads stdin only with `-`), `--password`, `--number`, `--confirm QUESTION` (only Yes or No), `--default VALUE` (repeatable with `--multi`), `--required`, `--index` (print the index, `-1` for typed text), `--timeout SECONDS`, `--json`, `--help`
-  - exit status: `0` answered, `1` cancelled (Escape, hidden, timed out, replaced by another menu, or "no" to `--confirm`), `2` error
+  - options: `--prompt TEXT`, `--multi`, `--text` (typed text is accepted too; it reads stdin only with `-`), `--password`, `--number`, `--confirm QUESTION` (only Yes or No), `--default VALUE` (repeatable with `--multi`), `--selected-row N`, `--required`, `--index` (print the index, `-1` for typed text), `--format FORMAT` (like rofi's: `s` value, `i` index, `d` index from 1, `q` quoted value, `f` typed text, `F` quoted typed text), `--timeout SECONDS`, `--json`, `--help`
+  - looks, all optional:
+    - `--message TEXT`: a line under the search bar
+    - `--image PATH|ICON`: a picture above the items
+    - `--active ROWS`, `--urgent ROWS`: items in blue or red. ROWS are like rofi's: `0,2`, `5:` (from 5), `-1` (the last), `2:4`, `7-9`
+    - `--buttons`: the items are buttons side by side, e.g. `--confirm 'Shut down?' --buttons`
+    - `--lines N`: how many items are shown at once (default: `list_length` in `[menu_plugin]`)
+    - `--markup`: the items have Pango markup, which is removed; `--separator TEXT`: items on stdin are split by TEXT
+  - row options follow an item like in rofi, after `\0`, separated by `\x1f`: `printf 'Music\0icon\x1ffolder-music\x1fdescription\x1f~/Music\n' | vonalc menu`
+    - `icon`: a name of the icon theme (GTK's, then hicolor and Adwaita) or an SVG or PNG path, with comma separated fallbacks
+    - `description`: dim text after the item, which is searched too; `meta`: hidden words which find the item; `display`: shown instead of the item, which is still printed
+    - `active`, `urgent`: `true` makes it blue or red; `nonselectable`: shown, but it can't be picked; `header`: a section title over the items after it; `permanent`: shown whatever is typed
+    - a line `\0prompt\x1fTEXT` sets the prompt, and so do `message`, `active` and `urgent` lines
+  - actions, other ways to pick an item: `--action LABEL[=KEY]` adds a button to each item and a key like `Alt+d` or `Ctrl+Return`; `--action =KEY` only a key. The first action exits with `10`, the second with `11`, and so on.
+  - rofi scripts can switch to `vonalc menu`: `-dmenu -p -mesg -a -u -l -i -sep -format -selected-row -select -multi-select -password -markup-rows -no-custom -only-match -kb-custom-1` … `-kb-custom-19` work, theme options are ignored
+  - exit status: `0` answered, `1` cancelled (Escape, hidden, timed out, replaced by another menu, or "no" to `--confirm`), `2` error, `10`-`28` picked by an action
   - example commands:
     - `printf 'red\ngreen\n' | vonalc menu --prompt 'Color?'` prints the picked color
     - `vonalc menu --index -- yes no` prints `0` or `1`
     - `vonalc menu --confirm 'Shut down?' && systemctl poweroff`
     - `name=$(vonalc menu --text --prompt 'Your name?')`
     - `ls | vonalc menu --multi --default a.txt` prints the picked files, one per line
+    - `printf 'Files\0icon\x1fsystem-file-manager\nTerminal\0icon\x1futilities-terminal\n' | vonalc menu`
+    - `ls | vonalc menu --action 'Delete=Alt+d'; [ $? = 10 ] && echo delete`
   - `--json` asks the questions of stdin one after another and prints the answers as a JSON object, e.g. `{"name": "Bob", "age": 42}`:
-    - input: a list of questions, or `{"timeout": SECONDS, "questions": [...]}`
-    - question fields: `id` (default: its index), `type` (`select` `multi` `text` `password` `confirm` `number`; default: `select` with `options`, otherwise `text`), `prompt`, `options` (strings, `label<TAB>value` strings or `{"label", "value"}`), `default` (a list for `multi`), `required`, `text` (`select` and `multi` accept typed text too)
+    - input: a list of questions, or `{"questions": [...], "timeout": SECONDS, "lines": N}`
+    - question fields: `id` (default: its index), `type` (`select` `multi` `text` `password` `confirm` `number`; default: `select` with `options`, otherwise `text`), `prompt`, `message`, `image`, `options`, `default` (a list for `multi`), `selected_row`, `required`, `text` (`select` and `multi` accept typed text too), `buttons`, `actions` (`["Edit", {"label": "Delete", "key": "Alt+d"}]`; an action ends the menu with its exit code and the answers so far)
+    - options: strings like items (`label<TAB>value`, row options too), `{"label", "value", "icon", "description", "meta", "active", "urgent", "nonselectable", "permanent"}`, or `{"header": "Title"}`
+    - `"form": true` shows every question on one page, like settings, with `"prompt"`, `"message"` and `"submit"` (the button, default `Done`). Only `select`, `multi` and `confirm` questions: they are buttons, check boxes and Yes/No.
     - answers: a string, a list of strings for `multi`, a number for `number`, `true`/`false` for `confirm`
   - while a menu is open, the other plugins don't run. It works even if `plugins` in the config doesn't list it.
+
+A form, with `--json`:
+
+![Menu form](./docs/menu-plugin-form.png)
+
+```sh
+vonalc menu --json <<'EOF'
+{"form": true, "prompt": "Screenshot", "message": "How should the screenshot be taken?", "submit": "Take it",
+ "questions": [
+  {"id": "area", "prompt": "Area", "options": ["Screen", "Window", "Region"], "default": "Window"},
+  {"id": "delay", "prompt": "Delay", "options": ["None\t0", "3 s\t3", "10 s\t10"], "default": "0"},
+  {"id": "show", "prompt": "Include", "type": "multi", "options": ["Pointer", "Shadow", "Border"], "default": ["Shadow"]},
+  {"id": "copy", "prompt": "Copy it", "type": "confirm", "default": true}]}
+EOF
+```
+Taken as it starts, it prints `{"area":"Window","delay":"0","show":["Shadow"],"copy":true}`
 
 Warning: On update you have to manually enable new plugins.
 
