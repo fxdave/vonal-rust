@@ -193,6 +193,8 @@ pub struct ImageMode {
     pub is_dragged: bool,
     /// Where the preview was last shown
     pub preview_rect: Rect,
+    /// The size the preview's corner was dragged to, in points
+    custom_size: Option<Vec2>,
     /// How wide the settings were last time, in points
     settings_width: f32,
 }
@@ -216,6 +218,7 @@ impl ImageMode {
             requested: None,
             is_dragged: false,
             preview_rect: Rect::NOTHING,
+            custom_size: None,
             settings_width: 320.0,
         }
     }
@@ -295,7 +298,11 @@ impl ImageMode {
 
         // the preview has the shape of the image, as big as the window lets it
         let max_size = vec2(ui.available_width().max(100.0), height);
-        let size = fit(self.settings.aspect(), max_size);
+        let size = match (self.settings.shape, self.custom_size) {
+            // as dragged, while it fits
+            (Shape::Custom(aspect), Some(custom)) => fit(aspect, custom.min(max_size)),
+            _ => fit(self.settings.aspect(), max_size),
+        };
         let pixels_per_point = ui.ctx().pixels_per_point();
         let preview_px = [
             (size.x * pixels_per_point).round().max(1.0) as u32,
@@ -344,13 +351,22 @@ impl ImageMode {
                 checkerboard(ui, rect);
             }
             if let Some(texture) = &self.preview {
+                // at the size it was made for: while the corner is dragged
+                // the new one is a frame late, and the old one isn't stretched
+                let [w, h] = texture.size();
+                let texture_size = vec2(w as f32, h as f32) / ui.ctx().pixels_per_point();
                 let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+                ui.painter_at(rect).image(
+                    texture.id(),
+                    Rect::from_min_size(rect.min, texture_size),
+                    uv,
+                    Color32::WHITE,
+                );
             }
             paint_handle(ui, rect, handle.hovered() || handle.dragged());
             if handle.dragged() {
                 if let Some(pointer) = handle.interact_pointer_pos() {
-                    self.settings.shape = Shape::Custom(custom_aspect(pointer - rect.min, max_size));
+                    self.resize(rect, custom_size(pointer - rect.min, max_size));
                 }
             }
             self.is_dragged = handle.dragged();
@@ -360,6 +376,30 @@ impl ImageMode {
                 "Drag or scroll to move, ctrl+scroll to zoom, double click to reset.\nDrag the corner to change the shape.",
             );
         });
+    }
+
+    /// Gives the preview `size`, showing more or less of the graph at the
+    /// same scale on the screen, from the same top left corner
+    fn resize(&mut self, rect: Rect, size: Vec2) {
+        let camera = self.camera();
+        let plot = self.plot_size();
+        let left = camera.center[0] - plot.x as f64 / 2.0 * camera.units_per_point[0];
+        let top = camera.center[1] + plot.y as f64 / 2.0 * camera.units_per_point[1];
+        self.settings.shape = Shape::Custom(size.x / size.y);
+        self.custom_size = Some(size);
+        // the image is always as wide in points: a narrower preview needs
+        // fewer graph units for each point
+        let scale = (size.x / rect.width().max(1.0)) as f64;
+        let units = camera.units_per_point.map(|unit| unit * scale);
+        let plot = self.plot_size();
+        let camera = Camera {
+            center: [
+                left + plot.x as f64 / 2.0 * units[0],
+                top - plot.y as f64 / 2.0 * units[1],
+            ],
+            units_per_point: units,
+        };
+        self.camera = Some(camera.clamped());
     }
 
     /// Moves the camera like the window's graph: drag and scroll move,
@@ -476,6 +516,10 @@ impl ImageMode {
                     });
                 }),
         );
+        if settings.shape != self.settings.shape {
+            // a chosen shape is as big as it can be
+            self.custom_size = None;
+        }
         self.settings = settings;
         action
     }
@@ -497,11 +541,19 @@ fn fit(aspect: f32, max_size: Vec2) -> Vec2 {
     }
 }
 
-/// The shape of a preview dragged to `size`: the preview can't grow past
-/// `max_size`, so dragging past it changes only the other side
-fn custom_aspect(size: Vec2, max_size: Vec2) -> f32 {
-    let size = size.clamp(Vec2::splat(20.0), max_size);
-    (size.x / size.y).clamp(CUSTOM_ASPECTS.0, CUSTOM_ASPECTS.1)
+/// The size of a preview dragged to `size`: it can't grow past `max_size`,
+/// so dragging past it changes only the other side, and the shape stays
+/// in `CUSTOM_ASPECTS`
+fn custom_size(size: Vec2, max_size: Vec2) -> Vec2 {
+    let size = size.clamp(Vec2::splat(40.0), max_size.max(Vec2::splat(40.0)));
+    let (narrowest, widest) = CUSTOM_ASPECTS;
+    if size.x / size.y > widest {
+        vec2(size.x, size.x / widest)
+    } else if size.x / size.y < narrowest {
+        vec2(size.y * narrowest, size.y)
+    } else {
+        size
+    }
 }
 
 /// Lines in the corner of the preview, like a window's resize grip
@@ -606,11 +658,12 @@ mod tests {
     #[test]
     fn dragging_the_corner_gives_the_shape() {
         let max = vec2(600.0, 300.0);
-        assert_eq!(custom_aspect(vec2(400.0, 200.0), max), 2.0);
-        // past the bottom: only the width changes it
-        assert_eq!(custom_aspect(vec2(450.0, 900.0), max), 1.5);
+        // where the corner is
+        assert_eq!(custom_size(vec2(400.0, 200.0), max), vec2(400.0, 200.0));
+        // past the bottom: only the width changes
+        assert_eq!(custom_size(vec2(450.0, 900.0), max), vec2(450.0, 300.0));
         // never a line
-        assert_eq!(custom_aspect(vec2(600.0, -50.0), max), CUSTOM_ASPECTS.1);
+        assert_eq!(custom_size(vec2(600.0, -50.0), max), vec2(600.0, 100.0));
         assert_eq!(fit(2.0, max), vec2(600.0, 300.0));
         assert_eq!(fit(1.0, max), vec2(300.0, 300.0));
     }

@@ -1047,14 +1047,14 @@ mod tests {
         };
         frame(&mut math, vec![]);
         let mode = math.image_mode.as_ref().unwrap();
-        let (before, camera) = (mode.preview_rect, mode.camera());
-        let corner = before.max - vec2(2.0, 2.0);
+        let (before, camera, before_region) = (mode.preview_rect, mode.camera(), mode.visible_region());
+        let corner = before.max;
         frame(&mut math, vec![Event::PointerMoved(corner)]);
         frame(&mut math, vec![button(corner, true)]);
-        // narrower: about square
-        let to = pos2(before.min.x + before.height(), corner.y);
-        for x in [corner.x - 10.0, (corner.x + to.x) / 2.0, to.x] {
-            frame(&mut math, vec![Event::PointerMoved(pos2(x, to.y))]);
+        // narrower and a little shorter: about square
+        let to = pos2(before.min.x + before.height() - 20.0, corner.y - 20.0);
+        for t in [0.1, 0.5, 1.0] {
+            frame(&mut math, vec![Event::PointerMoved(corner + (to - corner) * t)]);
         }
         frame(&mut math, vec![button(to, false)]);
         frame(&mut math, vec![]);
@@ -1065,10 +1065,17 @@ mod tests {
         }
         let [width, height] = mode.size();
         assert!((width as i32 - height as i32).abs() < 100, "{width}x{height}");
-        assert!(mode.preview_rect.width() < before.width() * 0.7);
-        // the corner isn't a drag of the image, and the scale stays 1:1
-        assert_eq!(mode.camera().center, camera.center);
+        // the corner stays under the pointer
+        let after = mode.preview_rect;
+        assert!((after.max - to).length() < 1.0, "{after:?} {to:?}");
+        // the same scale on the screen, and from the same top left: it shows
+        // less of the graph, not a smaller one
+        let scale = |mode: &ImageMode, rect: Rect| mode.camera().units_per_point[0] / rect.width() as f64;
+        assert!((scale(mode, after) / (camera.units_per_point[0] / before.width() as f64) - 1.0).abs() < 1e-3);
         let [ux, uy] = mode.camera().units_per_point;
         assert_eq!(ux, uy);
+        let [x0, x1, _, _] = mode.visible_region();
+        assert!(x1 - x0 < 0.7 * (before_region[1] - before_region[0]));
+        assert!((x0 - before_region[0]).abs() < 0.05 * (before_region[1] - before_region[0]));
     }
 }
