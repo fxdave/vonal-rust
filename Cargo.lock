@@ -1688,6 +1688,7 @@ dependencies = [
  "glutin",
  "glutin-winit",
  "inotify",
+ "png",
  "poll-promise",
  "raw-window-handle",
  "regex",

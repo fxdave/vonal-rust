@@ -58,6 +58,8 @@ A python proxy
     - `= sin(radians(90))` prints `1.0`
     - `= [i for i in range(1000) if i %99 == 0]` shows the numbers between 0 and 999 that are dividable by 99
     - `= y == 3**x` draws a graph. Equations with `x` or `y` are plotted: `y == f(x)`, `x == f(y)` and implicit ones like `x**2 + y**2 == 25`. Scroll, drag or ctrl+scroll to move and zoom, double click to reset.
+    - `= [y == x**i for i in range(1, 5)]` or `= [y == sin(x), y == cos(x), x**2 + y**2 == 4]` draws several equations in one graph, with a legend. A list, tuple or comprehension of equations works.
+    - under a graph: **Copy formula**, **Copy image** (a PNG, with `wl-copy` on Wayland or `xclip` on X11) and **Reset view**. Select them with Down, Left/Right and Enter, or click.
 
 ![Graph](./docs/math-plugin-graph.png)
 

@@ -1,18 +1,19 @@
 use egui::{
-    plot::{Line, Plot, PlotBounds, PlotPoints},
-    Color32, Ui,
+    plot::{Corner, Legend, Line, Plot, PlotBounds, PlotPoints},
+    Color32, Rect, Ui,
 };
 use poll_promise::Promise;
 use std::{
     process::{Command, Stdio},
     thread,
+    time::{Duration, Instant},
 };
 
 use super::{Plugin, PluginContext};
 use crate::{
     config::{ConfigBuilder, ConfigError},
     theme::list::List,
-    utils::clipboard::copy_to_clipboard,
+    utils::{clipboard::copy_to_clipboard, screenshot},
 };
 
 mod graph;
@@ -28,7 +29,24 @@ pub struct Math {
     config_prefix: String,
     config_python_header: String,
     config_graph: GraphConfig,
+    /// Like "Copied", shown for a moment under a graph
+    notice: Option<(String, Instant)>,
 }
+
+/// The space on the right of a graph, the same as on the left of the results
+const RIGHT_PADDING: f32 = 15.0;
+
+/// Colors of the equations in a graph
+const COLORS: [Color32; 8] = [
+    Color32::from_rgb(100, 180, 255),
+    Color32::from_rgb(255, 140, 90),
+    Color32::from_rgb(120, 220, 120),
+    Color32::from_rgb(230, 110, 200),
+    Color32::from_rgb(240, 210, 90),
+    Color32::from_rgb(90, 220, 220),
+    Color32::from_rgb(180, 150, 255),
+    Color32::from_rgb(220, 220, 220),
+];
 
 #[derive(Default, Clone)]
 struct GraphConfig {
@@ -54,7 +72,8 @@ enum MathResult {
 #[derive(Clone)]
 struct GraphResult {
     equation: Equation,
-    graph: Graph,
+    /// One for each equation
+    graphs: Vec<Graph>,
     /// The sampled area as `[x_min, x_max, y_min, y_max]`
     region: [f64; 4],
     /// The view when the equation is shown first
@@ -63,6 +82,18 @@ struct GraphResult {
     error: Option<String>,
     /// False for results of zoom and pan
     is_new: bool,
+}
+
+impl GraphResult {
+    /// The kinds of the equations, to know which axes are sampled
+    fn kinds(&self) -> Vec<EquationKind> {
+        match self.equation.kind {
+            EquationKind::Multi if !self.graphs.is_empty() => {
+                self.graphs.iter().map(|graph| graph.kind).collect()
+            }
+            kind => vec![kind],
+        }
+    }
 }
 
 impl Math {
@@ -84,14 +115,22 @@ impl Math {
 
     fn show_graph(&mut self, ui: &mut Ui, result: &GraphResult) -> Option<Job> {
         let [x0, x1, y0, y1] = result.home;
+        let kinds = result.kinds();
         let mut plot = Plot::new("math_graph")
             .height(self.config_graph.height)
+            // the same space on the right as on the left
+            .width((ui.available_width() - RIGHT_PADDING).max(50.0))
             .include_x(x0)
             .include_x(x1)
             .include_y(y0)
             .include_y(y1);
-        if result.equation.kind == EquationKind::Implicit {
+        // round circles, when there are only implicit equations
+        if kinds.iter().all(|kind| *kind == EquationKind::Implicit) {
             plot = plot.data_aspect(1.0);
+        }
+        let has_legend = result.graphs.len() > 1;
+        if has_legend {
+            plot = plot.legend(Legend::default().position(Corner::LeftTop));
         }
         if self.reset_plot {
             plot = plot.reset();
@@ -105,17 +144,24 @@ impl Math {
                     plot_ui.set_plot_bounds(safe);
                 }
             }
-            for line in &result.graph.lines {
-                plot_ui.line(
-                    Line::new(PlotPoints::new(line.clone()))
-                        .color(Color32::from_rgb(100, 180, 255))
-                        .width(2.0_f32),
-                );
+            for (i, graph) in result.graphs.iter().enumerate() {
+                let color = COLORS[i % COLORS.len()];
+                let name = graph.label.as_deref().filter(|_| has_legend);
+                for line in &graph.lines {
+                    let mut line = Line::new(PlotPoints::new(line.clone()))
+                        .color(color)
+                        .width(2.0_f32);
+                    if let Some(name) = name {
+                        line = line.name(name);
+                    }
+                    plot_ui.line(line);
+                }
             }
         });
         if let Some(error) = &result.error {
             ui.colored_label(Color32::from_white_alpha(64), error);
         }
+        self.show_graph_actions(ui, result, response.response.rect);
 
         // sample again when the view moved away from the sampled area
         let dragging = ui.input(|i| i.pointer.any_down());
@@ -127,11 +173,12 @@ impl Math {
         let differs = |a: f64, b: f64, size: f64| (a - b).abs() > size.abs() * 0.02;
         let x_moved = differs(visible[0], rx0, rx1 - rx0) || differs(visible[1], rx1, rx1 - rx0);
         let y_moved = differs(visible[2], ry0, ry1 - ry0) || differs(visible[3], ry1, ry1 - ry0);
-        let moved = match result.equation.kind {
+        // y == f(x) is sampled along x, x == f(y) along y, implicit ones on both
+        let moved = kinds.iter().any(|kind| match kind {
             EquationKind::YOfX => x_moved,
             EquationKind::XOfY => y_moved,
-            EquationKind::Implicit => x_moved || y_moved,
-        };
+            EquationKind::Implicit | EquationKind::Multi => x_moved || y_moved,
+        });
         if !moved || visible.iter().any(|v| !v.is_finite()) {
             return None;
         }
@@ -141,6 +188,47 @@ impl Math {
             home: result.home,
             is_new: false,
         })
+    }
+
+    /// Copy formula, copy image and reset view, under a graph
+    fn show_graph_actions(&mut self, ui: &mut Ui, result: &GraphResult, plot: Rect) {
+        let (mut copy_formula, mut copy_image, mut reset_view) = (false, false, false);
+        ui.add(
+            List::new()
+                .with_initally_selected_row(-1)
+                .with_builder(|ui| {
+                    ui.row(|ui| {
+                        copy_formula = ui.secondary_action("Copy formula").activated;
+                        copy_image = ui.secondary_action("Copy image").activated;
+                        reset_view = ui.secondary_action("Reset view").activated;
+                    });
+                }),
+        );
+        if copy_formula {
+            copy_to_clipboard(&result.equation.text);
+            self.notice = Some(("Formula copied".into(), Instant::now()));
+        }
+        if copy_image {
+            // it's read after this frame is drawn, see main.rs
+            screenshot::request(ui.ctx(), plot);
+            self.notice = Some(("Image copied".into(), Instant::now()));
+        }
+        if reset_view {
+            // the plot goes back to the first view, and it's sampled again
+            self.reset_plot = true;
+            ui.ctx().request_repaint();
+        }
+
+        const NOTICE_TIME: Duration = Duration::from_secs(2);
+        if let Some((text, at)) = &self.notice {
+            match NOTICE_TIME.checked_sub(at.elapsed()) {
+                Some(left) => {
+                    ui.colored_label(Color32::from_white_alpha(100), text);
+                    ui.ctx().request_repaint_after(left);
+                }
+                None => self.notice = None,
+            }
+        }
     }
 }
 
@@ -263,6 +351,33 @@ impl Math {
     }
 }
 
+/// The first view shows the interesting part of the values: y of `y == f(x)`
+/// and x of `x == f(y)`. With implicit ones too, the sampled area stays in it.
+fn first_view(region: [f64; 4], graphs: &[Graph]) -> [f64; 4] {
+    let has_implicit = graphs.iter().any(|graph| graph.kind == EquationKind::Implicit);
+    let range_of = |kind| {
+        graphs
+            .iter()
+            .filter(|graph| graph.kind == kind)
+            .filter_map(|graph| graph.value_range)
+            .reduce(|[a, b], [c, d]| [a.min(c), b.max(d)])
+    };
+    let mut view = region;
+    for (kind, at) in [(EquationKind::YOfX, 2), (EquationKind::XOfY, 0)] {
+        if let Some([lo, hi]) = range_of(kind) {
+            let pad = (hi - lo) * 0.05;
+            if has_implicit {
+                view[at] = view[at].min(lo - pad);
+                view[at + 1] = view[at + 1].max(hi + pad);
+            } else {
+                view[at] = lo - pad;
+                view[at + 1] = hi + pad;
+            }
+        }
+    }
+    view
+}
+
 fn bounds_to_region(bounds: &PlotBounds) -> [f64; 4] {
     let [x0, y0] = bounds.min();
     let [x1, y1] = bounds.max();
@@ -341,6 +456,8 @@ impl Job {
                 let [x0, x1, y0, y1] = region;
                 let (n, m) = match equation.kind {
                     EquationKind::YOfX | EquationKind::XOfY => (config.samples, 0),
+                    // python picks the grid of each implicit equation
+                    EquationKind::Multi => (config.samples, config.grid_samples),
                     EquationKind::Implicit => {
                         // square cells, grid_samples along the longer side
                         let long = config.grid_samples as f64;
@@ -383,19 +500,16 @@ impl Job {
                     },
                 };
                 let error = samples.error.clone();
-                let graph = samples.into_graph();
-                // the first view shows the interesting part of the values
-                if let (true, Some([lo, hi])) = (is_new, graph.value_range) {
-                    let pad = (hi - lo) * 0.05;
-                    match equation.kind {
-                        EquationKind::YOfX => home = [x0, x1, lo - pad, hi + pad],
-                        EquationKind::XOfY => home = [lo - pad, hi + pad, y0, y1],
-                        EquationKind::Implicit => {}
-                    }
+                let Some(graphs) = samples.into_graphs() else {
+                    // like `[x == 1 for x in range(3)]`, it's plain python
+                    return Job::Text(equation.text).run(header, config);
+                };
+                if is_new {
+                    home = first_view(home, &graphs);
                 }
                 MathResult::Graph(GraphResult {
                     equation,
-                    graph,
+                    graphs,
                     region,
                     home,
                     error,
@@ -447,6 +561,28 @@ mod tests {
         assert_eq!(shorten(&many_lines).lines().count(), 20);
     }
 
+    fn graph(kind: EquationKind, value_range: Option<[f64; 2]>) -> Graph {
+        Graph {
+            kind,
+            value_range,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn first_view_shows_the_values() {
+        let region = [-10.0, 10.0, -10.0, 10.0];
+        let y_of_x = graph(EquationKind::YOfX, Some([0.0, 100.0]));
+        assert_eq!(first_view(region, &[y_of_x.clone()]), [-10.0, 10.0, -5.0, 105.0]);
+        // several: all of them
+        let other = graph(EquationKind::YOfX, Some([-100.0, 0.0]));
+        assert_eq!(first_view(region, &[y_of_x.clone(), other]), [-10.0, 10.0, -110.0, 110.0]);
+        // with an implicit one the sampled area stays
+        let small = graph(EquationKind::YOfX, Some([0.0, 1.0]));
+        let circle = graph(EquationKind::Implicit, None);
+        assert_eq!(first_view(region, &[small, circle]), region);
+    }
+
     #[test]
     fn safe_axis_keeps_normal_views() {
         assert_eq!(safe_axis(-10.0, 10.0), Some((-10.0, 10.0)));
@@ -473,10 +609,10 @@ mod tests {
         math.config_graph.height = 300.0;
         let result = GraphResult {
             equation: Equation::parse(equation).unwrap(),
-            graph: Graph {
+            graphs: vec![Graph {
                 lines: vec![vec![[0.1, -2.3], [1.0, 0.0], [10.0, 2.3]]],
                 ..Default::default()
-            },
+            }],
             region: [-10.0, 10.0, -10.0, 10.0],
             home: [-10.0, 10.0, -10.0, 10.0],
             error: None,

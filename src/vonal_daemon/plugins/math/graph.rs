@@ -1,4 +1,5 @@
-//! Plots equations like `y == 3**x` or `x**2 + y**2 == 1`.
+//! Plots equations like `y == 3**x` or `x**2 + y**2 == 1`, or a list of them
+//! like `[y == x**i for i in range(3)]`.
 //!
 //! Python samples the equation (see graph.py) and prints JSON.
 //! Rust turns the samples into line segments.
@@ -12,25 +13,33 @@ pub const PYTHON_PROGRAM: &str = include_str!("graph.py");
 /// An expression of the form `lhs == rhs` which uses `x` or `y`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Equation {
+    /// The expression as it was typed
+    pub text: String,
     pub lhs: String,
     pub rhs: String,
     pub kind: EquationKind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum EquationKind {
     /// `y == f(x)`, `rhs` is `f(x)`
+    #[default]
     YOfX,
     /// `x == f(y)`, `rhs` is `f(y)`
     XOfY,
     /// Anything else, like `x**2 + y**2 == 1`
     Implicit,
+    /// A list, tuple or comprehension of equations, `rhs` is all of it.
+    /// Python decides if it really is one, and the kind of each equation.
+    Multi,
 }
 
 impl Equation {
     /// Returns an equation if the expression is one, `None` otherwise.
     pub fn parse(expression: &str) -> Option<Self> {
-        let at = find_top_level_equals(expression)?;
+        let Some(at) = find_top_level_equals(expression) else {
+            return Self::parse_multi(expression);
+        };
         let lhs = expression[..at].trim();
         let rhs = expression[at + 2..].trim();
         if lhs.is_empty() || rhs.is_empty() {
@@ -62,6 +71,7 @@ impl Equation {
         };
 
         Some(Self {
+            text: expression.trim().to_string(),
             lhs: lhs.to_string(),
             rhs: rhs.to_string(),
             kind,
@@ -74,8 +84,66 @@ impl Equation {
             EquationKind::YOfX => "x",
             EquationKind::XOfY => "y",
             EquationKind::Implicit => "implicit",
+            EquationKind::Multi => "multi",
         }
     }
+
+    /// Things like `[y == x**i for i in range(3)]` or `(y == x, y == -x)`:
+    /// brackets around all of it, with `==` and `x` or `y` inside.
+    fn parse_multi(expression: &str) -> Option<Self> {
+        let text = expression.trim();
+        if !is_wrapped(text) || !text.contains("==") {
+            return None;
+        }
+        let names = free_names(text);
+        if !names.iter().any(|n| n == "x" || n == "y") || names.iter().any(|n| n == "lambda") {
+            return None;
+        }
+        Some(Self {
+            text: text.to_string(),
+            lhs: String::new(),
+            rhs: text.to_string(),
+            kind: EquationKind::Multi,
+        })
+    }
+}
+
+/// Whether the first bracket closes at the very end, like `[...]` but not `(a) + (b)`.
+fn is_wrapped(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
+        return false;
+    };
+    if !matches!((first, last), (b'[', b']') | (b'(', b')')) {
+        return false;
+    }
+    let mut depth = 0;
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if let Some(q) = quote {
+            if c == b'\\' {
+                i += 1;
+            } else if c == q {
+                quote = None;
+            }
+        } else {
+            match c {
+                b'\'' | b'"' => quote = Some(c),
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return i == bytes.len() - 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Finds the only `==` which is not inside brackets or strings.
@@ -175,12 +243,22 @@ pub struct Samples {
     pub h: Vec<Vec<Option<f64>>>,
     #[serde(default)]
     pub v: Vec<Vec<Option<f64>>>,
+    #[serde(default)]
     pub error: Option<String>,
+    /// The equation, in a list of them
+    #[serde(default)]
+    pub label: Option<String>,
+    /// The equations of mode "multi"
+    #[serde(default)]
+    pub graphs: Vec<Samples>,
 }
 
-/// Lines to draw, ready for the plot.
+/// Lines of one equation to draw, ready for the plot.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Graph {
+    pub kind: EquationKind,
+    /// The equation, shown in the legend when there are more
+    pub label: Option<String>,
     pub lines: Vec<Vec<[f64; 2]>>,
     /// A good default view as `[min, max]` for the axis of the values.
     /// `None` for implicit equations, they use the sampled area.
@@ -192,7 +270,18 @@ impl Samples {
         serde_json::from_str(json).map_err(|e| e.to_string())
     }
 
+    /// One graph for each equation. Mode "none" means it wasn't a list of
+    /// equations: `None`, so it's shown as text.
+    pub fn into_graphs(self) -> Option<Vec<Graph>> {
+        match self.mode.as_str() {
+            "none" => None,
+            "multi" => Some(self.graphs.into_iter().map(Samples::into_graph).collect()),
+            _ => Some(vec![self.into_graph()]),
+        }
+    }
+
     pub fn into_graph(self) -> Graph {
+        let label = self.label.clone();
         match self.mode.as_str() {
             "x" | "y" => {
                 let segments = split_segments(&self.ts, &self.vs, &self.mids);
@@ -207,9 +296,17 @@ impl Samples {
                             .collect()
                     })
                     .collect();
-                Graph { lines, value_range }
+                let kind = if swap { EquationKind::XOfY } else { EquationKind::YOfX };
+                Graph {
+                    kind,
+                    label,
+                    lines,
+                    value_range,
+                }
             }
             _ => Graph {
+                kind: EquationKind::Implicit,
+                label,
                 lines: marching_squares(&self.xs, &self.ys, &self.h, &self.v),
                 value_range: None,
             },
@@ -404,7 +501,6 @@ mod tests {
         assert_eq!(kind("x >= 1"), None);
         assert_eq!(kind("y = 3"), None);
         assert_eq!(kind("y == x == 1"), None);
-        assert_eq!(kind("[x for x in range(3) if x == 1]"), None);
         assert_eq!(kind("(lambda x: x == 1)(1)"), None);
         assert_eq!(kind("lambda x: x == 1"), None);
         assert_eq!(kind("'x' == 'y'"), None);
@@ -412,6 +508,29 @@ mod tests {
         assert_eq!(kind("0x1f == 31"), None);
         assert_eq!(kind("y =="), None);
         assert_eq!(kind("'==' + str(x)"), None);
+    }
+
+    #[test]
+    fn detects_lists_of_equations() {
+        assert_eq!(kind("[y == x**i for i in range(3)]"), Some(EquationKind::Multi));
+        assert_eq!(kind("(y == sin(x), y == cos(x))"), Some(EquationKind::Multi));
+        assert_eq!(kind(" [y == x, x**2 + y**2 == 1] "), Some(EquationKind::Multi));
+        // python decides later that this one is plain python
+        assert_eq!(kind("[x for x in range(3) if x == 1]"), Some(EquationKind::Multi));
+        assert_eq!(
+            Equation::parse("[y == x]").unwrap().text,
+            "[y == x]".to_string()
+        );
+    }
+
+    #[test]
+    fn ignores_other_lists() {
+        assert_eq!(kind("[1, 2] + [3]"), None);
+        assert_eq!(kind("(y) + (x == 1)"), None);
+        assert_eq!(kind("[a == b for a in range(3)]"), None);
+        assert_eq!(kind("[x, y]"), None);
+        assert_eq!(kind("[lambda x: x == 1]"), None);
+        assert_eq!(kind("[']', x == 1]"), Some(EquationKind::Multi));
     }
 
     #[test]

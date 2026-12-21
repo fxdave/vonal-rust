@@ -358,6 +358,19 @@ fn redraw(
     // draw things behind egui here
     egui_glow.paint(gl_window.window());
     // draw things on top of egui here
+
+    // a plugin asked for a part of this frame as an image, like a graph
+    if let Some(rect) = utils::screenshot::take(&egui_glow.egui_ctx) {
+        let size = gl_window.window().inner_size();
+        let pixels_per_point = egui_glow.egui_ctx.pixels_per_point();
+        match utils::screenshot::read_png(&gl, rect, pixels_per_point, [size.width, size.height]) {
+            // wl-copy and xclip may take a moment
+            Ok(png) => {
+                std::thread::spawn(move || utils::clipboard::copy_image_to_clipboard(&png));
+            }
+            Err(error) => eprintln!("Couldn't copy the image: {error}"),
+        }
+    }
     if let Err(error) = gl_window.swap_buffers() {
         eprintln!("Failed to present a frame: {error}");
     }
