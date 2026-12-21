@@ -1,5 +1,6 @@
 use std::error::Error;
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::{fs, os::unix::net::UnixListener, sync::mpsc, time::Duration, time::Instant};
 use std::{os::unix::net::UnixStream, thread};
@@ -116,11 +117,26 @@ struct SocketError {
     message: String,
 }
 
+/// Whether egui is running a frame on the event loop thread
+static IS_IN_FRAME: AtomicBool = AtomicBool::new(false);
+
 fn start_gui(mut app: app::App, rx: mpsc::Receiver<UserEvent>) {
     let mut event_loop: EventLoop<UserEvent> = EventLoopBuilder::with_user_event().build();
     let (mut gl_window, gl) = windowing::create_display(&event_loop);
     let gl = std::sync::Arc::new(gl);
     let mut egui_glow = egui_glow::EguiGlow::new(&event_loop, gl.clone(), None);
+
+    // Background work, like a plugin's command, asks egui for a repaint when it's done.
+    // That has to wake the event loop, otherwise the result only shows on the next input.
+    let repaint_proxy = std::sync::Mutex::new(event_loop.create_proxy());
+    egui_glow.egui_ctx.set_request_repaint_callback(move |info| {
+        // during a frame the requested repaint is already scheduled, and paced, by `redraw`
+        if info.after.is_zero() && !IS_IN_FRAME.load(Ordering::Relaxed) {
+            if let Ok(proxy) = repaint_proxy.lock() {
+                let _ = proxy.send_event(UserEvent::Repaint);
+            }
+        }
+    });
 
     let proxy = event_loop.create_proxy();
 
@@ -194,6 +210,11 @@ fn handle_platform_event(
         }
         Event::UserEvent(UserEvent::CliCommands(commands)) => {
             parse_cli(commands.0, event_loop, gl_window, app);
+        }
+        Event::UserEvent(UserEvent::Repaint) => {
+            if gl_window.can_draw() {
+                gl_window.window().request_redraw();
+            }
         }
         Event::UserEvent(UserEvent::Quit) => control_flow.set_exit(),
         Event::UserEvent(UserEvent::ConfigEvent(event)) => match event {
@@ -294,11 +315,13 @@ fn redraw(
     gl: Arc<Context>,
 ) -> ControlFlow {
     let scale_factor = gl_window.window().scale_factor() as f32 * app.config.scale_factor;
+    IS_IN_FRAME.store(true, Ordering::Relaxed);
     let repaint_after = egui_glow.run(gl_window.window(), |egui_ctx| {
         #[allow(clippy::cast_possible_truncation)]
         egui_ctx.set_pixels_per_point(scale_factor);
         app.update(egui_ctx, gl_window);
     });
+    IS_IN_FRAME.store(false, Ordering::Relaxed);
 
     // the layout was made for the old size, so it's only drawn in the next frame
     if gl_window.take_is_resized() {
@@ -355,6 +378,8 @@ fn start_config_watcher(tx: &mpsc::Sender<UserEvent>) -> Result<(), Box<dyn Erro
 #[derive(Debug)]
 enum UserEvent {
     Quit,
+    /// egui asked for a repaint from outside a frame
+    Repaint,
     CliCommands(Commands),
     ConfigEvent(ConfigEvent),
 }
