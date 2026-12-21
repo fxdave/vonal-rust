@@ -63,6 +63,17 @@ struct Formulas {
     plain: String,
 }
 
+impl Formulas {
+    /// The one to show: Unicode when the fonts have all of it
+    fn readable(&self) -> &str {
+        if crate::theme::has_superscript_letters() {
+            &self.unicode
+        } else {
+            &self.plain
+        }
+    }
+}
+
 /// Where a graph is on the screen and what it shows
 #[derive(Clone, Copy)]
 struct GraphView {
@@ -150,11 +161,113 @@ impl Math {
         self.promise = Some(promise);
     }
 
+    /// The analysis of an equation: its formula, then its graph, each with
+    /// what it can be copied as. One list, so the keyboard goes through all.
     fn show_graph(&mut self, ui: &mut Ui, result: &GraphResult) -> Option<Job> {
         if self.image_mode.is_some() {
             return self.show_image_mode(ui, result);
         }
         let top = ui.cursor().top();
+        let python = result.equation.text.clone();
+        let (latex, unicode, shown) = match &self.formulas {
+            Some(formulas) => (
+                formulas.latex.clone(),
+                formulas.unicode.clone(),
+                formulas.readable().to_string(),
+            ),
+            None => ("…".to_string(), "…".to_string(), python.clone()),
+        };
+        // LaTeX and Python are code, so they're shown in monospace
+        let formulas = [
+            ("Unicode", unicode, false),
+            ("LaTeX", latex, true),
+            ("Python", python, true),
+        ];
+        let mut copy_formula: Option<(&str, String)> = None;
+        let (mut copy_image, mut reset_view) = (false, false);
+        let mut view = None;
+        ui.add(
+            List::new()
+                .with_initally_selected_row(-1)
+                .with_builder(|ui| {
+                    ui.passive_row(|ui| section_title(ui, "Formula"));
+                    ui.passive_row(|ui| {
+                        ui.label(
+                            RichText::new(shorten_line(&shown))
+                                .size(22.0)
+                                .color(Color32::from_gray(235)),
+                        );
+                        ui.add_space(4.0);
+                    });
+                    for (name, text, monospace) in &formulas {
+                        ui.row(|ui| {
+                            row_title(ui, name);
+                            if ui.secondary_action("Copy").activated {
+                                copy_formula = Some((name, text.clone()));
+                            }
+                            // what is copied
+                            let mut text = RichText::new(shorten_line(text)).color(Color32::from_gray(200));
+                            if *monospace {
+                                // the monospace font looks bigger at the same size
+                                let body = egui::TextStyle::Body.resolve(ui.ui.style()).size;
+                                text = text.monospace().size(body * 0.82);
+                            }
+                            ui.ui.label(text);
+                        });
+                    }
+                    ui.passive_row(|ui| {
+                        ui.add_space(SECTION_GAP);
+                        section_title(ui, "Graph");
+                    });
+                    ui.passive_row(|ui| view = Some(self.show_plot(ui, result)));
+                    ui.row(|ui| {
+                        row_title(ui, "");
+                        copy_image = ui.accent_action("Copy image…").activated;
+                        // only when there is something to reset
+                        if self.can_reset {
+                            reset_view = ui.secondary_action("Reset view").activated;
+                        }
+                    });
+                }),
+        );
+        let view = view?;
+        if let Some((name, text)) = copy_formula {
+            copy_to_clipboard(&text);
+            self.notice = Some((format!("{name} copied"), Instant::now()));
+        }
+        if copy_image {
+            let title = self
+                .formulas
+                .as_ref()
+                .map_or_else(|| result.equation.text.clone(), |f| f.readable().to_string());
+            self.image_mode = Some(ImageMode::new(
+                result.graphs.clone(),
+                result.region,
+                view,
+                title,
+                self.image_settings,
+            ));
+            // the settings start without a selected row
+            ListState::reset(ui.ctx(), -1);
+        }
+        if reset_view {
+            // the plot goes back to the first view, and it's sampled again
+            self.reset_plot = true;
+            ui.ctx().request_repaint();
+        }
+        self.show_notice(ui);
+        self.graph_height = ui.cursor().top() - top;
+
+        // sample again when the view moved away from the sampled area
+        let dragging = ui.input(|i| i.pointer.any_down());
+        if self.promise.is_some() || dragging {
+            return None;
+        }
+        resample(result, bounds_to_region(&view.bounds))
+    }
+
+    /// The graph, which can be moved and zoomed
+    fn show_plot(&mut self, ui: &mut Ui, result: &GraphResult) -> GraphView {
         let [x0, x1, y0, y1] = result.home;
         let kinds = result.kinds();
         let mut plot = Plot::new("math_graph")
@@ -206,95 +319,7 @@ impl Math {
             self.home_bounds = Some(view.bounds);
         }
         self.can_reset = self.view_moved(&view.bounds);
-        self.show_graph_actions(ui, result, view);
-        self.graph_height = ui.cursor().top() - top;
-
-        // sample again when the view moved away from the sampled area
-        let dragging = ui.input(|i| i.pointer.any_down());
-        if self.promise.is_some() || dragging {
-            return None;
-        }
-        resample(result, bounds_to_region(response.transform.bounds()))
-    }
-
-    /// Under a graph: first what acts on the graph, then the formula in each format
-    fn show_graph_actions(&mut self, ui: &mut Ui, result: &GraphResult, view: GraphView) {
-        let python = result.equation.text.clone();
-        let (latex, unicode) = match &self.formulas {
-            Some(formulas) => (formulas.latex.clone(), formulas.unicode.clone()),
-            None => ("…".to_string(), "…".to_string()),
-        };
-        // Python and LaTeX are code, so they're shown in monospace
-        let formulas = [
-            ("Python", python, true),
-            ("LaTeX", latex, true),
-            ("Unicode", unicode, false),
-        ];
-        let mut copy_formula: Option<(&str, String)> = None;
-        let (mut copy_image, mut reset_view) = (false, false);
-        ui.add_space(4.0);
-        ui.add(
-            List::new()
-                .with_initally_selected_row(-1)
-                .with_builder(|ui| {
-                    ui.row(|ui| {
-                        row_title(ui, "Graph");
-                        copy_image = ui.accent_action("Copy image…").activated;
-                        // only when there is something to reset
-                        if self.can_reset {
-                            reset_view = ui.secondary_action("Reset view").activated;
-                        }
-                    });
-                    // the formulas are a group of their own
-                    ui.passive_row(|ui| ui.add_space(8.0));
-                    for (name, text, monospace) in &formulas {
-                        ui.row(|ui| {
-                            row_title(ui, name);
-                            if ui.secondary_action("Copy").activated {
-                                copy_formula = Some((name, text.clone()));
-                            }
-                            // what is copied
-                            let mut text = RichText::new(shorten_line(text)).color(Color32::from_gray(220));
-                            if *monospace {
-                                // the monospace font looks bigger at the same size
-                                let body = egui::TextStyle::Body.resolve(ui.ui.style()).size;
-                                text = text.monospace().size(body * 0.82);
-                            }
-                            ui.ui.label(text);
-                        });
-                    }
-                }),
-        );
-        if let Some((name, text)) = copy_formula {
-            copy_to_clipboard(&text);
-            self.notice = Some((format!("{name} copied"), Instant::now()));
-        }
-        if copy_image {
-            let title = self
-                .formulas
-                .as_ref()
-                .map_or_else(|| result.equation.text.clone(), |f| {
-                    match crate::theme::has_superscript_letters() {
-                        true => f.unicode.clone(),
-                        false => f.plain.clone(),
-                    }
-                });
-            self.image_mode = Some(ImageMode::new(
-                result.graphs.clone(),
-                result.region,
-                view,
-                title,
-                self.image_settings,
-            ));
-            // the settings start without a selected row
-            ListState::reset(ui.ctx(), -1);
-        }
-        if reset_view {
-            // the plot goes back to the first view, and it's sampled again
-            self.reset_plot = true;
-            ui.ctx().request_repaint();
-        }
-        self.show_notice(ui);
+        view
     }
 
     /// Whether the view was moved or zoomed since the plot was reset
@@ -567,6 +592,19 @@ fn resample(result: &GraphResult, visible: [f64; 4]) -> Option<Job> {
         home: result.home,
         is_new: false,
     })
+}
+
+/// Between the formula and the graph, in points
+const SECTION_GAP: f32 = 14.0;
+
+/// Like "Formula" above a part of the analysis
+fn section_title(ui: &mut Ui, title: &str) {
+    ui.label(
+        RichText::new(title)
+            .size(15.0)
+            .strong()
+            .color(Color32::from_gray(170)),
+    );
 }
 
 /// The title of a row of buttons, as wide in every row, so the buttons line up
@@ -912,7 +950,8 @@ mod tests {
                 });
             });
         };
-        let pointer = || Event::PointerMoved(pos2(400.0, 150.0));
+        // on the plot, under the formula
+        let pointer = || Event::PointerMoved(pos2(400.0, 320.0));
         // as it was first shown: nothing to reset
         for _ in 0..3 {
             frame(&mut math, vec![pointer()]);

@@ -59,10 +59,11 @@ A python proxy
     - `= [i for i in range(1000) if i %99 == 0]` shows the numbers between 0 and 999 that are dividable by 99
     - `= y == 3**x` draws a graph. Equations with `x` or `y` are plotted: `y == f(x)`, `x == f(y)` and implicit ones like `x**2 + y**2 == 25`. Scroll, drag or ctrl+scroll to move and zoom, double click to reset.
     - `= [y == x**i for i in range(1, 5)]` or `= [y == sin(x), y == cos(x), x**2 + y**2 == 4]` draws several equations in one graph, with a legend. A list, tuple or comprehension of equations works.
-    - under a graph (Down, Left/Right and Enter, or click):
-      - **Copy image…** opens a live preview of the PNG with its settings: shape (16:9, 4:3, 3:2, 1:1, or custom: drag the corner of the preview), width (1280 to 3840 pixels), dark or light theme, solid or transparent background, line width, and the title, grid and legend. Drag or scroll the preview to move it, ctrl+scroll to zoom, double click to go back. Images have the same scale on both axes, whatever their shape. It uses `wl-copy` on Wayland or `xclip` on X11.
-      - **Reset view**, once the graph was moved or zoomed
-      - The formula as Python (as typed), LaTeX (`y = 3^{x}`) and Unicode (`y = 3ˣ`), each shown with a **Copy** button
+    - an equation is shown as an analysis (Down, Left/Right and Enter, or click):
+      - **Formula**: the equation written out (`y = 3ˣ`), with a **Copy** button for each format: Unicode, LaTeX (`y = 3^{x}`) and Python (as typed)
+      - **Graph**: the plot, with
+        - **Copy image…**, a live preview of the PNG with its settings: shape (16:9, 4:3, 3:2, 1:1, or custom: drag the corner of the preview), width (1280 to 3840 pixels), dark or light theme, solid or transparent background, line width, and the title, grid and legend. Drag or scroll the preview to move it, ctrl+scroll to zoom, double click to go back. Images have the same scale on both axes, whatever their shape. It uses `wl-copy` on Wayland or `xclip` on X11.
+        - **Reset view**, once the graph was moved or zoomed
 
 ![Graph](./docs/math-plugin-graph.png)
 
