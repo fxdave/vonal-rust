@@ -262,7 +262,7 @@ fn parse_cli(
 ) {
     for command in &commands {
         match command {
-            Command::Show => show_window(gl_window, true),
+            Command::Show => bring_window(event_loop, gl_window),
             Command::Hide => hide_window(gl_window),
             Command::Toggle => toggle_window(event_loop, gl_window),
             Command::SetQuery { query } => {
@@ -287,10 +287,20 @@ fn toggle_window(
     event_loop: &EventLoopWindowTarget<UserEvent>,
     gl_window: &mut GlutinWindowContext,
 ) {
-    if !gl_window.is_visible() {
-        show_window(gl_window, true);
-    } else if gl_window.is_on_focused_monitor() {
+    if gl_window.is_visible() && gl_window.is_on_focused_monitor() {
         hide_window(gl_window);
+    } else {
+        bring_window(event_loop, gl_window);
+    }
+}
+
+/// Shows the window where the user is, also when it's open somewhere else
+fn bring_window(
+    event_loop: &EventLoopWindowTarget<UserEvent>,
+    gl_window: &mut GlutinWindowContext,
+) {
+    if !gl_window.is_visible() || gl_window.is_on_focused_monitor() {
+        show_window(gl_window, true);
     } else if gl_window.is_wayland() {
         // The compositor decides where a window goes and puts a new one where the user is
         gl_window.set_visible(false);
