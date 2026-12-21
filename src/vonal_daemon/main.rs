@@ -101,7 +101,16 @@ fn start_socket(tx: &mpsc::Sender<UserEvent>) -> Result<(), Box<dyn Error>> {
         }
 
         match bincode::deserialize(&buffer) {
-            Ok(commands) => tx.send(UserEvent::CliCommands(commands))?,
+            Ok(commands) => {
+                let commands: Commands = commands;
+                // a menu answers on the same connection, when the user has answered
+                let wants_answer = commands
+                    .0
+                    .iter()
+                    .any(|command| matches!(command, Command::Menu(_)));
+                let client = wants_answer.then_some(stream);
+                tx.send(UserEvent::CliCommands(commands, client))?
+            }
             Err(error) => {
                 eprintln!("Failed to decode a command ({} bytes): {error}", buffer.len());
             }
@@ -208,8 +217,8 @@ fn handle_platform_event(
         Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
             gl_window.window().request_redraw();
         }
-        Event::UserEvent(UserEvent::CliCommands(commands)) => {
-            parse_cli(commands.0, event_loop, gl_window, app);
+        Event::UserEvent(UserEvent::CliCommands(commands, client)) => {
+            parse_cli(commands.0, client, event_loop, gl_window, app);
         }
         Event::UserEvent(UserEvent::Repaint) => {
             if gl_window.can_draw() {
@@ -246,25 +255,43 @@ fn handle_platform_event(
         },
         _ => {}
     }
+
+    // Escape, `vonalc hide`, toggle or closing the window cancels the menu
+    if !gl_window.should_be_visible() {
+        app.cancel_menu();
+    }
 }
 
 fn parse_cli(
     commands: Vec<Command>,
+    mut client: Option<UnixStream>,
     event_loop: &EventLoopWindowTarget<UserEvent>,
     gl_window: &mut GlutinWindowContext,
     app: &mut app::App,
 ) {
-    for command in &commands {
+    for command in commands {
         match command {
             Command::Show => show_window(gl_window, true),
             Command::Hide => hide_window(gl_window),
             Command::Toggle => toggle_window(event_loop, gl_window),
             Command::SetQuery { query } => {
-                app.query = query.into();
+                app.query = query;
                 app.reset_search_input_cursor = true;
                 gl_window.window().request_redraw();
             }
             Command::Restart => restart(),
+            Command::Menu(request) => {
+                let Some(client) = client.take() else {
+                    continue;
+                };
+                app.start_menu(request, plugins::MenuClient::new(client));
+                let was_visible = gl_window.should_be_visible();
+                show_window(gl_window, true);
+                if was_visible {
+                    gl_window.window().focus_window();
+                }
+                gl_window.window().request_redraw();
+            }
         }
     }
 }
@@ -380,6 +407,7 @@ enum UserEvent {
     Quit,
     /// egui asked for a repaint from outside a frame
     Repaint,
-    CliCommands(Commands),
+    /// The client waits for an answer, if it asked a menu
+    CliCommands(Commands, Option<UnixStream>),
     ConfigEvent(ConfigEvent),
 }

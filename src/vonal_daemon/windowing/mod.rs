@@ -270,6 +270,12 @@ impl GlutinWindowContext {
             .unwrap_or_else(|| self.is_visible.get())
     }
 
+    /// Whether vonal last showed the window, which is known right away,
+    /// unlike what the window system says.
+    pub fn should_be_visible(&self) -> bool {
+        self.is_visible.get()
+    }
+
     pub fn set_visible(&self, visible: bool) {
         self.is_visible.set(visible);
         self.window.set_visible(visible);
