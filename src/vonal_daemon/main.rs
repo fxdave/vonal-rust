@@ -1,7 +1,7 @@
 use std::error::Error;
-use std::io::{BufRead, BufReader};
+use std::io::Read;
 use std::sync::Arc;
-use std::{fs, os::unix::net::UnixListener, path::Path, sync::mpsc, time::Instant};
+use std::{fs, os::unix::net::UnixListener, sync::mpsc, time::Duration, time::Instant};
 use std::{os::unix::net::UnixStream, thread};
 
 use crate::config::ConfigError;
@@ -53,38 +53,56 @@ fn main() {
 }
 
 fn start_socket(tx: &mpsc::Sender<UserEvent>) -> Result<(), Box<dyn Error>> {
-    let socket = Path::new(common::SOCKET_PATH);
+    let socket = common::socket_path();
 
-    if UnixStream::connect(socket).is_ok() {
+    if UnixStream::connect(&socket).is_ok() {
         return Err(Box::new(SocketError {
-            message: "One daemon is already listening".into(),
+            message: format!("One daemon is already listening on {}", socket.display()),
         }));
     }
 
     // Delete old socket if necessary
     if socket.exists() {
-        fs::remove_file(socket)?;
+        fs::remove_file(&socket)?;
     }
 
     // Bind to socket
-    let stream = UnixListener::bind(socket).or(Err(SocketError {
-        message: "Failed to bind socket.".into(),
-    }))?;
+    let stream = UnixListener::bind(&socket).map_err(|error| SocketError {
+        message: format!("Failed to bind socket {}: {error}", socket.display()),
+    })?;
 
-    println!("Server started, waiting for clients");
+    eprintln!("Server started on {}, waiting for clients", socket.display());
 
     // Iterate over clients, blocks if no client available
     for client in stream.incoming() {
-        let stream = client?;
-        let mut reader = BufReader::new(stream);
-        if let Err(error) = reader.fill_buf() {
-            println!("{:?}", error);
+        // A single misbehaving client must never take the daemon down, so
+        // per-client failures are logged and skipped instead of returned.
+        let mut stream = match client {
+            Ok(stream) => stream,
+            Err(error) => {
+                eprintln!("Failed to accept a client: {error}");
+                continue;
+            }
+        };
+
+        // Without a timeout, a client that connects but never writes blocks
+        // this loop forever, silently freezing every command that follows.
+        if let Err(error) = stream.set_read_timeout(Some(Duration::from_secs(2))) {
+            eprintln!("Failed to set a read timeout: {error}");
         }
-        let result = bincode::deserialize(reader.buffer());
-        match result {
+
+        // Read the whole message. A single read can return a partial one,
+        // which then fails to decode.
+        let mut buffer = Vec::new();
+        if let Err(error) = stream.read_to_end(&mut buffer) {
+            eprintln!("Failed to read from a client: {error}");
+            continue;
+        }
+
+        match bincode::deserialize(&buffer) {
             Ok(commands) => tx.send(UserEvent::CliCommands(commands))?,
             Err(error) => {
-                println!("{error:?}")
+                eprintln!("Failed to decode a command ({} bytes): {error}", buffer.len());
             }
         }
     }
@@ -288,8 +306,20 @@ fn redraw(
         return ControlFlow::Poll;
     }
     let control_flow = if repaint_after.is_zero() {
-        gl_window.window().request_redraw();
-        ControlFlow::Poll
+        match gl_window.frame_interval() {
+            // vsync paces the loop
+            None => {
+                gl_window.window().request_redraw();
+                ControlFlow::Poll
+            }
+            // Without vsync the loop would spin as fast as the GPU allows and starve
+            // `vonalc` commands. No `request_redraw` here: a pending redraw is delivered
+            // without waiting, so the next frame is requested on `ResumeTimeReached`.
+            Some(interval) => match Instant::now().checked_add(interval) {
+                Some(instant) => ControlFlow::WaitUntil(instant),
+                None => ControlFlow::Poll,
+            },
+        }
     } else if let Some(instant) = Instant::now().checked_add(repaint_after) {
         ControlFlow::WaitUntil(instant)
     } else {
@@ -305,7 +335,9 @@ fn redraw(
     // draw things behind egui here
     egui_glow.paint(gl_window.window());
     // draw things on top of egui here
-    gl_window.swap_buffers().unwrap();
+    if let Err(error) = gl_window.swap_buffers() {
+        eprintln!("Failed to present a frame: {error}");
+    }
 
     control_flow
 }
