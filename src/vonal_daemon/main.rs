@@ -13,7 +13,7 @@ use egui_glow::glow::{self};
 use egui_glow::painter::Context;
 use windowing::GlutinWindowContext;
 use winit::event::{Event, StartCause, WindowEvent};
-use winit::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
+use winit::event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopWindowTarget};
 use winit::platform::run_return::EventLoopExtRunReturn;
 
 mod app;
@@ -100,7 +100,7 @@ struct SocketError {
 
 fn start_gui(mut app: app::App, rx: mpsc::Receiver<UserEvent>) {
     let mut event_loop: EventLoop<UserEvent> = EventLoopBuilder::with_user_event().build();
-    let (gl_window, gl) = windowing::create_display(&event_loop);
+    let (mut gl_window, gl) = windowing::create_display(&event_loop);
     let gl = std::sync::Arc::new(gl);
     let mut egui_glow = egui_glow::EguiGlow::new(&event_loop, gl.clone(), None);
 
@@ -112,13 +112,14 @@ fn start_gui(mut app: app::App, rx: mpsc::Receiver<UserEvent>) {
         }
     });
 
-    event_loop.run_return(|event, _, control_flow| {
+    event_loop.run_return(|event, event_loop, control_flow| {
         handle_platform_event(
             event,
+            event_loop,
             control_flow,
             &mut app,
             &mut egui_glow,
-            &gl_window,
+            &mut gl_window,
             gl.clone(),
         )
     });
@@ -126,21 +127,29 @@ fn start_gui(mut app: app::App, rx: mpsc::Receiver<UserEvent>) {
 
 fn handle_platform_event(
     event: Event<UserEvent>,
+    event_loop: &EventLoopWindowTarget<UserEvent>,
     control_flow: &mut ControlFlow,
     app: &mut app::App,
     egui_glow: &mut egui_glow::EguiGlow,
-    gl_window: &GlutinWindowContext,
+    gl_window: &mut GlutinWindowContext,
     gl: Arc<Context>,
 ) {
+    gl_window.recreate_hidden_window(event_loop);
+
     match event {
         Event::RedrawRequested(_) => {
-            *control_flow = redraw(app, egui_glow, gl_window, gl);
+            *control_flow = if gl_window.can_draw() {
+                redraw(app, egui_glow, gl_window, gl)
+            } else {
+                ControlFlow::Wait
+            };
         }
-        Event::WindowEvent { event, .. } => {
+        Event::WindowEvent { window_id, event } if window_id == gl_window.window().id() => {
             match event {
                 WindowEvent::CloseRequested | WindowEvent::Destroyed => {
-                    gl_window.window().set_visible(false);
+                    gl_window.set_visible(false);
                 }
+                WindowEvent::Focused(is_focused) => gl_window.set_focused(is_focused),
                 WindowEvent::Resized(ref physical_size) => {
                     gl_window.resize(*physical_size);
                 }
@@ -152,7 +161,7 @@ fn handle_platform_event(
                 _ => {}
             }
 
-            if gl_window.window().is_visible().unwrap_or(false) {
+            if gl_window.is_visible() {
                 let event_response = egui_glow.on_event(&event);
                 if event_response.repaint {
                     gl_window.window().request_redraw();
@@ -166,7 +175,7 @@ fn handle_platform_event(
             gl_window.window().request_redraw();
         }
         Event::UserEvent(UserEvent::CliCommands(commands)) => {
-            parse_cli(commands.0, gl_window, app);
+            parse_cli(commands.0, event_loop, gl_window, app);
         }
         Event::UserEvent(UserEvent::Quit) => control_flow.set_exit(),
         Event::UserEvent(UserEvent::ConfigEvent(event)) => match event {
@@ -200,15 +209,17 @@ fn handle_platform_event(
     }
 }
 
-fn parse_cli(commands: Vec<Command>, gl_window: &GlutinWindowContext, app: &mut app::App) {
+fn parse_cli(
+    commands: Vec<Command>,
+    event_loop: &EventLoopWindowTarget<UserEvent>,
+    gl_window: &mut GlutinWindowContext,
+    app: &mut app::App,
+) {
     for command in &commands {
         match command {
             Command::Show => show_window(gl_window, true),
             Command::Hide => hide_window(gl_window),
-            Command::Toggle => {
-                let show = !gl_window.window().is_visible().unwrap_or(false);
-                show_window(gl_window, show);
-            }
+            Command::Toggle => toggle_window(event_loop, gl_window),
             Command::SetQuery { query } => {
                 app.query = query.into();
                 app.reset_search_input_cursor = true;
@@ -226,16 +237,36 @@ fn restart() {
     std::process::exit(0);
 }
 
+/// Hides the window only when it's where the user is, otherwise it's brought there.
+fn toggle_window(
+    event_loop: &EventLoopWindowTarget<UserEvent>,
+    gl_window: &mut GlutinWindowContext,
+) {
+    if !gl_window.is_visible() {
+        show_window(gl_window, true);
+    } else if gl_window.is_on_focused_monitor() {
+        hide_window(gl_window);
+    } else if gl_window.is_wayland() {
+        // The compositor decides where a window goes and puts a new one where the user is
+        gl_window.set_visible(false);
+        gl_window.recreate_hidden_window(event_loop);
+        show_window(gl_window, true);
+    } else {
+        show_window(gl_window, true);
+        gl_window.window().focus_window();
+    }
+}
+
 fn hide_window(gl_window: &GlutinWindowContext) {
-    gl_window.window().set_visible(false);
+    gl_window.set_visible(false);
 }
 
 fn show_window(gl_window: &GlutinWindowContext, show: bool) {
-    gl_window.window().set_visible(show);
-    let monitor = gl_window
-        .get_focused_monitor()
-        .expect("pointer is not on the monitor");
-    gl_window.window().set_outer_position(monitor.position());
+    gl_window.set_visible(show);
+    // when the monitor isn't found, the window shows the error itself
+    if let Ok(monitor) = gl_window.get_focused_monitor() {
+        gl_window.window().set_outer_position(monitor.position());
+    }
 }
 
 fn redraw(
@@ -250,6 +281,12 @@ fn redraw(
         egui_ctx.set_pixels_per_point(scale_factor);
         app.update(egui_ctx, gl_window);
     });
+
+    // the layout was made for the old size, so it's only drawn in the next frame
+    if gl_window.take_is_resized() {
+        gl_window.window().request_redraw();
+        return ControlFlow::Poll;
+    }
     let control_flow = if repaint_after.is_zero() {
         gl_window.window().request_redraw();
         ControlFlow::Poll
