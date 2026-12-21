@@ -271,7 +271,12 @@ impl Math {
             let title = self
                 .formulas
                 .as_ref()
-                .map_or_else(|| result.equation.text.clone(), |f| f.plain.clone());
+                .map_or_else(|| result.equation.text.clone(), |f| {
+                    match crate::theme::has_superscript_letters() {
+                        true => f.unicode.clone(),
+                        false => f.plain.clone(),
+                    }
+                });
             self.image_mode = Some(ImageMode::new(
                 result.graphs.clone(),
                 view,
@@ -643,9 +648,14 @@ impl Job {
                     EquationKind::XOfY => ([y0, y1], [x0, x1]),
                     _ => ([x0, x1], [y0, y1]),
                 };
-                // formula.py too, so the legend shows equations like y = x²
+                // formula.py too, so the legend shows equations like y = x²,
+                // and like y = xⁱ when the fonts have superscript letters
+                let plain = match crate::theme::has_superscript_letters() {
+                    true => "False",
+                    false => "True",
+                };
                 let program = format!(
-                    "AS_LIBRARY = True\n{FORMULA_PROGRAM}\n{}",
+                    "AS_LIBRARY = True\nPLAIN_LABELS = {plain}\n{FORMULA_PROGRAM}\n{}",
                     graph::PYTHON_PROGRAM
                 );
                 let args: Vec<String> = [

@@ -150,7 +150,7 @@ def make_lambda(mode, body, bound=()):
 def pretty(node):
     """The equation for people, like y = x², when formula.py is there too"""
     try:
-        return Writer(False, plain=True).text(node)
+        return Writer(False, plain=globals().get("PLAIN_LABELS", True)).text(node)
     except Exception:
         return ast.unparse(node)
 
