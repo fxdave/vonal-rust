@@ -8,9 +8,8 @@ use egui_extras::RetainedImage;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 
 use crate::{
-    common::MenuRequest,
     config::{ConfigBuilder, ConfigError, Dimension},
-    plugins::{MenuClient, PluginContext, PluginManager, Preparation},
+    plugins::{CommandContext, PluginClient, PluginContext, PluginManager, Preparation},
     theme::list::ListState,
     windowing::MonitorError,
     GlutinWindowContext,
@@ -45,6 +44,7 @@ pub struct App {
     prompt_icon: RetainedImage,
     plugin_manager: PluginManager,
     error: Option<String>,
+    window_visible: bool,
 }
 
 impl App {
@@ -60,6 +60,7 @@ impl App {
             plugin_manager: PluginManager::new(),
             error: None,
             reset_search_input_cursor: false,
+            window_visible: false,
         }
     }
 }
@@ -204,22 +205,25 @@ impl App {
         });
     }
 
-    /// Asks a menu for `vonalc menu`
-    pub fn start_menu(&mut self, request: MenuRequest, client: MenuClient) {
-        self.query.clear();
-        self.plugin_manager.start_menu(request, client);
+    /// Runs `vonalc <name> [args…]`, returns whether the plugin wants the window to be shown
+    pub fn run_plugin_command(
+        &mut self,
+        name: &str,
+        args: Vec<String>,
+        stdin: Option<String>,
+        client: PluginClient,
+    ) -> bool {
+        let mut ctx = CommandContext::new(&mut self.query);
+        self.plugin_manager.run_command(name, args, stdin, client, &mut ctx);
+        ctx.wants_window()
     }
 
-    pub fn is_menu_active(&self) -> bool {
-        self.plugin_manager.is_menu_active()
-    }
-
-    /// The window was hidden, nobody answers the menu
-    pub fn cancel_menu(&mut self) {
-        if self.is_menu_active() {
-            self.plugin_manager.cancel_menu();
-            self.query.clear();
+    /// Tells the plugins when the window was hidden
+    pub fn set_window_visible(&mut self, visible: bool) {
+        if self.window_visible && !visible {
+            self.plugin_manager.window_hidden(&mut CommandContext::new(&mut self.query));
         }
+        self.window_visible = visible;
     }
 
     pub fn set_error(&mut self, error: Option<String>) {

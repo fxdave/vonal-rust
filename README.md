@@ -75,72 +75,25 @@ A configurable password manager plugin. It works with every password managers, h
 
 ## menu_plugin
 
-A general menu for scripts, like `dmenu`, `rofi -dmenu` or `zenity`: `vonalc menu` asks the user in vonal's window and prints the answer.
-  - while a menu is open, it owns the window: the query filters its items, other plugins don't run
-  - Enter or a click picks, Up/Down move, Escape clears the query, then cancels
-  - it always works, even if your `plugins` list in the config was saved before this plugin existed
-  - exit status: `0` answered, `1` cancelled (Escape, the window was hidden, `--timeout`, another menu took its place, or "No" to `--confirm`), `2` error (e.g. the daemon isn't running)
-
-Pick one item, from stdin or from the arguments:
-
-```sh
-printf 'red\ngreen\nblue\n' | vonalc menu --prompt 'Color?'
-vonalc menu -- yes no
-```
-
-Show a label but print a value, separated by a TAB, or print the index of the item:
-
-```sh
-printf 'Firefox\tfirefox\nTerminal\talacritty\n' | vonalc menu --prompt 'Open' | sh
-ls | vonalc menu --index
-```
-
-Questions:
-
-```sh
-vonalc menu --confirm 'Shut down?' && systemctl poweroff
-name=$(vonalc menu --text --prompt 'Your name?')
-pass=$(vonalc menu --password --prompt 'Passphrase')
-age=$(vonalc menu --number --default 30 --prompt 'Age?')
-# pick several, one per line (Enter toggles, Ctrl+Enter is done)
-printf 'a\nb\nc\n' | vonalc menu --multi --default a
-# an item or anything typed
-git branch --format='%(refname:short)' | vonalc menu --text --prompt 'Branch'
-```
-
-Every option is in `vonalc menu --help`: `--prompt`, `--multi`, `--text`, `--password`, `--number`, `--confirm`, `--default` (more times with `--multi`), `--required`, `--index`, `--timeout SECONDS`, `--json`.
-
-### Questionnaires
-
-`vonalc menu --json` reads a list of questions from stdin, asks them one after another, and prints the answers as a JSON object. Alt+Left (or the Back button) goes back to the previous question.
-
-```sh
-vonalc menu --json <<'JSON' | jq .
-[
-  {"id": "color", "prompt": "Favorite color?", "options": ["red", {"label": "Green (nature)", "value": "green"}], "default": "green"},
-  {"id": "toppings", "type": "multi", "prompt": "Toppings?", "options": ["cheese", "ham", "olives"], "required": true},
-  {"id": "name", "type": "text", "prompt": "Your name?", "default": "Anon"},
-  {"id": "age", "type": "number", "prompt": "Age?"},
-  {"id": "agree", "type": "confirm", "prompt": "Agree?"}
-]
-JSON
-# {"color": "green", "toppings": ["cheese"], "name": "Anon", "age": 42, "agree": true}
-```
-
-The input is a list of questions, or `{"timeout": SECONDS, "questions": [...]}`. A question:
-
-| field      | type                              | meaning |
-|------------|-----------------------------------|---------|
-| `id`       | string                            | key of the answer, the index of the question by default |
-| `type`     | `select` `multi` `text` `password` `confirm` `number` | `select` when it has `options`, otherwise `text` |
-| `prompt`   | string                            | the question |
-| `options`  | list of strings or `{"label", "value"}` | the items, a string can be `label<TAB>value` |
-| `default`  | string, number, bool, or a list for `multi` | preselected option or prefilled text |
-| `required` | bool                              | an empty answer isn't accepted, default `false` |
-| `text`     | bool                              | `select` and `multi` accept typed text too |
-
-The answers: `select`, `text` and `password` give a string, `multi` a list of strings, `number` a number, `confirm` `true` or `false`. If one question is cancelled, nothing is printed and the exit status is `1`.
-
+A menu for scripts, like `dmenu` or `zenity`: `vonalc menu` asks the user in the window and prints the answer.
+  - trigger: `vonalc menu [OPTIONS] [ITEM ...]`, items are lines of stdin or arguments, `label<TAB>value` shows the label and prints the value
+  - shortcuts:
+    - typing filters, Enter or click picks, Up, Down, Escape clears the query, then cancels
+    - `--multi`: Enter toggles, Ctrl+Enter is done
+    - `--json`: Alt+Left goes back
+  - options: `--prompt TEXT`, `--multi`, `--text` (typed text is accepted too), `--password`, `--number`, `--confirm QUESTION`, `--default VALUE` (repeatable with `--multi`), `--required`, `--index` (print the index, `-1` for typed text), `--timeout SECONDS`, `--json`, `--help`
+  - exit status: `0` answered, `1` cancelled (Escape, hidden, timed out, replaced by another menu, or "no" to `--confirm`), `2` error
+  - example commands:
+    - `printf 'red\ngreen\n' | vonalc menu --prompt 'Color?'` prints the picked color
+    - `vonalc menu --index -- yes no` prints `0` or `1`
+    - `vonalc menu --confirm 'Shut down?' && systemctl poweroff`
+    - `name=$(vonalc menu --text --prompt 'Your name?')`
+    - `ls | vonalc menu --multi --default a.txt` prints the picked files, one per line
+  - `--json` asks the questions of stdin one after another and prints the answers as a JSON object, e.g. `{"name": "Bob", "age": 42}`:
+    - input: a list of questions, or `{"timeout": SECONDS, "questions": [...]}`
+    - question fields: `id` (default: its index), `type` (`select` `multi` `text` `password` `confirm` `number`; default: `select` with `options`, otherwise `text`), `prompt`, `options` (strings, `label<TAB>value` strings or `{"label", "value"}`), `default` (a list for `multi`), `required`, `text` (`select` and `multi` accept typed text too)
+    - answers: a string, a list of strings for `multi`, a number for `number`, `true`/`false` for `confirm`
+  - while a menu is open, the other plugins don't run. It works even if `plugins` in the config doesn't list it.
 
 Warning: On update you have to manually enable new plugins.
 
@@ -153,7 +106,7 @@ Synopsis: `vonalc commandA arg1 arg2 commandB arg1 ...`
 - `hide`: hide the window
 - `toggle`: show/hide the window
 - `set_query "something"`: writes the word "something" to the searchbar.
-- `menu [OPTIONS] [ITEM ...]`: asks the user and prints the answer, see [menu_plugin](#menu_plugin). It takes every argument after it, so it can only be the first command.
+- `<plugin command> [ARG ...]`: a command of a plugin, e.g. `menu`, see [menu_plugin](#menu_plugin). It takes every argument after it, so it can only be the first command.
 
 # Configuration
 

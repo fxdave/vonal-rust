@@ -7,12 +7,17 @@ use std::time::{Duration, Instant};
 
 use egui::{Color32, Event, Key, Modifiers, Ui};
 
-use super::{MenuClient, PluginContext};
+use super::{CommandContext, Plugin, PluginClient, PluginContext};
 use crate::{
-    common::{AnswerValue, MenuReply, MenuRequest, Pick, Question, QuestionKind},
+    common::PluginOutput,
     config::{ConfigBuilder, ConfigError},
     theme::list::{List, ListState},
 };
+use args::{format_reply, MenuArgs, Parsed, USAGE};
+use request::{AnswerValue, MenuReply, Pick, Question, QuestionKind};
+
+mod args;
+mod request;
 
 const DEFAULT_LIST_LENGTH: usize = 10;
 /// How often it's checked whether the client is still waiting
@@ -21,14 +26,13 @@ const CLIENT_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 #[derive(Default)]
 pub struct Menu {
     active: Option<ActiveMenu>,
-    /// The list of the menu is left behind for the next plugin
-    clear_list: bool,
     config_list_length: usize,
 }
 
 struct ActiveMenu {
-    request: MenuRequest,
-    client: MenuClient,
+    /// The questions, and how the answers are printed
+    args: MenuArgs,
+    client: PluginClient,
     deadline: Option<Instant>,
     /// The index of the asked question
     step: usize,
@@ -62,17 +66,15 @@ impl Menu {
         }
     }
 
-    pub fn is_active(&self) -> bool {
-        self.active.is_some()
-    }
-
     /// Asks the new menu. A menu that's still open is cancelled.
-    pub fn start(&mut self, request: MenuRequest, client: MenuClient) {
-        let deadline = request
+    fn start(&mut self, args: MenuArgs, client: PluginClient) {
+        self.cancel();
+        let deadline = args
+            .request
             .timeout
             .and_then(|seconds| Instant::now().checked_add(Duration::from_secs(seconds)));
         self.active = Some(ActiveMenu {
-            request,
+            args,
             client,
             deadline,
             step: 0,
@@ -86,23 +88,60 @@ impl Menu {
         });
     }
 
-    /// The client gets `Cancelled` when it's dropped
-    pub fn cancel(&mut self) {
-        if self.active.take().is_some() {
-            self.clear_list = true;
+    fn cancel(&mut self) {
+        if let Some(menu) = self.active.take() {
+            menu.client.reply(format_reply(&menu.args, MenuReply::Cancelled));
         }
     }
 
     fn finish(&mut self, ctx: &mut PluginContext<'_>, reply: MenuReply) {
         if let Some(menu) = self.active.take() {
-            menu.client.reply(&reply);
+            menu.client.reply(format_reply(&menu.args, reply));
         }
         ctx.query.clear();
         ctx.gl_window.set_visible(false);
-        self.clear_list = true;
+    }
+}
+
+impl Plugin for Menu {
+    fn command_name(&self) -> Option<&'static str> {
+        Some("menu")
     }
 
-    pub fn configure(&mut self, mut builder: ConfigBuilder) -> Result<ConfigBuilder, ConfigError> {
+    fn run_command(
+        &mut self,
+        args: Vec<String>,
+        stdin: Option<String>,
+        client: PluginClient,
+        ctx: &mut CommandContext<'_>,
+    ) {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        match args::parse(&args, stdin.as_deref()) {
+            Ok(Parsed::Menu(args)) => {
+                ctx.query.clear();
+                self.start(args, client);
+                ctx.show_window();
+            }
+            Ok(Parsed::Help) => client.reply(PluginOutput::stdout(USAGE.into())),
+            Ok(Parsed::NeedsStdin) => client.ask_for_stdin(),
+            Err(error) => client.reply(PluginOutput::error(error)),
+        }
+    }
+
+    /// While a menu is open it owns the window
+    fn is_modal(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// Nobody answers the menu
+    fn window_hidden(&mut self, ctx: &mut CommandContext<'_>) {
+        if self.is_modal() {
+            self.cancel();
+            ctx.query.clear();
+        }
+    }
+
+    fn configure(&mut self, mut builder: ConfigBuilder) -> Result<ConfigBuilder, ConfigError> {
         builder.group("menu_plugin", |builder| {
             self.config_list_length = builder.get_or_create("list_length", DEFAULT_LIST_LENGTH)?;
             Ok(())
@@ -110,10 +149,7 @@ impl Menu {
         Ok(builder)
     }
 
-    pub fn before_search(&mut self, ctx: &mut PluginContext<'_>) {
-        if std::mem::take(&mut self.clear_list) {
-            ListState::clear(ctx.egui_ctx);
-        }
+    fn before_search(&mut self, ctx: &mut PluginContext<'_>) {
         let Some(menu) = self.active.as_mut() else {
             return;
         };
@@ -125,7 +161,6 @@ impl Menu {
             }
             ctx.query.clear();
             ctx.gl_window.set_visible(false);
-            ListState::clear(ctx.egui_ctx);
             return;
         }
         if menu
@@ -142,7 +177,7 @@ impl Menu {
             });
         ctx.egui_ctx.request_repaint_after(check_after);
 
-        let question = &menu.request.questions[menu.step];
+        let question = &menu.args.request.questions[menu.step];
         if menu.fresh {
             menu.fresh = false;
             menu.error = None;
@@ -159,7 +194,7 @@ impl Menu {
         }
         menu.previous_query = ctx.query.clone();
 
-        let progress = match menu.request.questions.len() {
+        let progress = match menu.args.request.questions.len() {
             1 => String::new(),
             count => format!("({}/{count}) ", menu.step + 1),
         };
@@ -176,7 +211,7 @@ impl Menu {
         }
     }
 
-    pub fn search(&mut self, ui: &mut Ui, ctx: &mut PluginContext<'_>) {
+    fn search(&mut self, ui: &mut Ui, ctx: &mut PluginContext<'_>) {
         let Some(menu) = self.active.as_mut() else {
             return;
         };
@@ -185,12 +220,12 @@ impl Menu {
             ui.ctx().request_repaint();
             return;
         }
-        let question = &menu.request.questions[menu.step];
+        let question = &menu.args.request.questions[menu.step];
         let query = ctx.query.clone();
         let mut action = None;
 
         // header
-        let has_steps = menu.request.questions.len() > 1;
+        let has_steps = menu.args.request.questions.len() > 1;
         if has_steps || (!query.is_empty() && !question.prompt.is_empty()) {
             ui.horizontal(|ui| {
                 if has_steps && menu.step > 0 && ui.small_button("Back (Alt+Left)").clicked() {
@@ -320,7 +355,7 @@ impl Menu {
                 Err(error) => menu.error = Some(error),
                 Ok(answer) => {
                     menu.answers.push(answer);
-                    if menu.step + 1 < menu.request.questions.len() {
+                    if menu.step + 1 < menu.args.request.questions.len() {
                         menu.step += 1;
                         menu.fresh = true;
                         ui.ctx().request_repaint();
@@ -333,13 +368,6 @@ impl Menu {
         }
 
         ctx.break_flow();
-    }
-}
-
-impl crate::common::Choice {
-    /// Whether it's the given default, by value or by label
-    fn is(&self, default: &str) -> bool {
-        self.value == default || self.label == default
     }
 }
 
@@ -489,7 +517,7 @@ fn check_answer(question: &Question, answer: AnswerValue) -> Result<AnswerValue,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::Choice;
+    use request::Choice;
 
     fn question(kind: QuestionKind, options: &[&str]) -> Question {
         Question {

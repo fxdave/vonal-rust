@@ -1,8 +1,9 @@
-//! `vonalc menu`: asks the user in vonal's window and prints the answer.
+//! The arguments of `vonalc menu`, and what it prints
 
 use serde_json::{Map, Number, Value};
 
-use crate::common::{AnswerValue, Choice, MenuReply, MenuRequest, Question, QuestionKind};
+use super::request::{AnswerValue, Choice, MenuReply, MenuRequest, Question, QuestionKind};
+use crate::common::PluginOutput;
 
 pub const USAGE: &str = "\
 Usage: vonalc menu [OPTIONS] [ITEM ...]
@@ -56,10 +57,39 @@ pub struct MenuArgs {
 pub enum Parsed {
     Menu(MenuArgs),
     Help,
+    /// The items or the questions are on stdin, which wasn't sent yet
+    NeedsStdin,
+}
+
+/// Parses the arguments after `menu` and stdin, if it was sent.
+/// The error is the whole message for stderr.
+pub fn parse(args: &[&str], stdin: Option<&str>) -> Result<Parsed, String> {
+    let mut menu = match parse_args(args) {
+        Ok(Parsed::Menu(menu)) => menu,
+        Ok(other) => return Ok(other),
+        Err(error) => return Err(format!("vonalc menu: {error}")),
+    };
+
+    if menu.json || wants_stdin_items(&menu) {
+        let Some(input) = stdin else {
+            return Ok(Parsed::NeedsStdin);
+        };
+        if !menu.json {
+            add_stdin_items(&mut menu, input);
+        } else if !input.trim().is_empty() {
+            let request =
+                parse_json(input).map_err(|error| format!("vonalc menu --json: {error}"))?;
+            menu.request.questions = request.questions;
+            menu.request.timeout = request.timeout.or(menu.request.timeout);
+        }
+    }
+
+    validate(&menu.request).map_err(|error| format!("vonalc menu: {error}"))?;
+    Ok(Parsed::Menu(menu))
 }
 
 /// Parses the arguments after `menu`
-pub fn parse_args(args: &[&str]) -> Result<Parsed, String> {
+fn parse_args(args: &[&str]) -> Result<Parsed, String> {
     let mut menu = MenuArgs::default();
     let mut question = Question::default();
     let mut kinds = Vec::new();
@@ -142,18 +172,21 @@ pub fn parse_args(args: &[&str]) -> Result<Parsed, String> {
 }
 
 /// Whether the items of the question are still to be read from stdin
-pub fn wants_stdin_items(args: &MenuArgs) -> bool {
+fn wants_stdin_items(args: &MenuArgs) -> bool {
     match args.request.questions.as_slice() {
         [question] => {
             question.options.is_empty()
-                && matches!(question.kind, QuestionKind::Select | QuestionKind::Text)
+                && matches!(
+                    question.kind,
+                    QuestionKind::Select | QuestionKind::Multi | QuestionKind::Text
+                )
         }
         _ => false,
     }
 }
 
 /// Adds the lines of stdin as items
-pub fn add_stdin_items(args: &mut MenuArgs, input: &str) {
+fn add_stdin_items(args: &mut MenuArgs, input: &str) {
     if let Some(question) = args.request.questions.first_mut() {
         question.options.extend(
             input
@@ -169,8 +202,8 @@ pub fn add_stdin_items(args: &mut MenuArgs, input: &str) {
     }
 }
 
-/// Checks the request before it's sent
-pub fn validate(request: &MenuRequest) -> Result<(), String> {
+/// Checks the request before it's asked
+fn validate(request: &MenuRequest) -> Result<(), String> {
     if request.questions.is_empty() {
         return Err("there's no question to ask".into());
     }
@@ -197,7 +230,7 @@ fn describe(question: &Question) -> String {
 /// Reads the questions of `--json`.
 ///
 /// Either a list of questions, or `{"timeout": 30, "questions": [...]}`.
-pub fn parse_json(text: &str) -> Result<MenuRequest, String> {
+fn parse_json(text: &str) -> Result<MenuRequest, String> {
     let spec: Value =
         serde_json::from_str(text).map_err(|error| format!("invalid JSON: {error}"))?;
     let (questions, timeout) = match &spec {
@@ -327,35 +360,11 @@ fn plain_text(value: &Value) -> String {
     }
 }
 
-/// What `vonalc` prints, and its exit code
-#[derive(Debug, PartialEq)]
-pub struct Output {
-    pub stdout: String,
-    pub stderr: String,
-    pub code: u8,
-}
-
-impl Output {
-    fn exit(code: u8) -> Self {
-        Self {
-            stdout: String::new(),
-            stderr: String::new(),
-            code,
-        }
-    }
-}
-
-/// Turns the reply of the daemon into the printed answer
-pub fn format_reply(args: &MenuArgs, reply: MenuReply) -> Output {
+/// What `vonalc menu` prints, and its exit code
+pub fn format_reply(args: &MenuArgs, reply: MenuReply) -> PluginOutput {
     let answers = match reply {
         MenuReply::Answered(answers) => answers,
-        MenuReply::Cancelled | MenuReply::TimedOut => return Output::exit(1),
-        MenuReply::Error(message) => {
-            return Output {
-                stderr: format!("vonalc: {message}\n"),
-                ..Output::exit(2)
-            }
-        }
+        MenuReply::Cancelled | MenuReply::TimedOut => return PluginOutput::cancelled(),
     };
 
     if args.json {
@@ -363,19 +372,13 @@ pub fn format_reply(args: &MenuArgs, reply: MenuReply) -> Output {
         for (question, answer) in args.request.questions.iter().zip(answers) {
             object.insert(question.id.clone(), json_answer(question.kind, answer));
         }
-        return Output {
-            stdout: format!("{}\n", Value::Object(object)),
-            ..Output::exit(0)
-        };
+        return PluginOutput::stdout(format!("{}\n", Value::Object(object)));
     }
 
     match answers.into_iter().next() {
-        Some(AnswerValue::Bool(yes)) => Output::exit(if yes { 0 } else { 1 }),
-        Some(answer) => Output {
-            stdout: text_answer(answer, args.index),
-            ..Output::exit(0)
-        },
-        None => Output::exit(1),
+        Some(AnswerValue::Bool(true)) => PluginOutput::exit(0),
+        Some(AnswerValue::Bool(false)) | None => PluginOutput::cancelled(),
+        Some(answer) => PluginOutput::stdout(text_answer(answer, args.index)),
     }
 }
 
@@ -425,12 +428,15 @@ fn json_number(number: f64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::Pick;
+    use crate::{
+        common::{EXIT_CANCELLED, EXIT_ERROR},
+        plugins::menu::request::Pick,
+    };
 
     fn menu(args: &[&str]) -> MenuArgs {
         match parse_args(args).unwrap() {
             Parsed::Menu(menu) => menu,
-            Parsed::Help => panic!("unexpected help"),
+            other => panic!("unexpected {other:?}"),
         }
     }
 
@@ -507,6 +513,45 @@ mod tests {
         assert_eq!(question.options.len(), 2);
         assert!(!wants_stdin_items(&menu(&["--confirm", "Sure?"])));
         assert!(!wants_stdin_items(&menu(&["--password"])));
+        assert!(wants_stdin_items(&menu(&["--multi"])));
+    }
+
+    #[test]
+    fn asks_for_stdin_when_needed() {
+        assert_eq!(parse(&[], None), Ok(Parsed::NeedsStdin));
+        assert_eq!(parse(&["--json"], None), Ok(Parsed::NeedsStdin));
+        assert_eq!(parse(&["--help"], None), Ok(Parsed::Help));
+        assert!(matches!(parse(&["a", "b"], None), Ok(Parsed::Menu(_))));
+        assert!(matches!(
+            parse(&["--confirm", "Sure?"], None),
+            Ok(Parsed::Menu(_))
+        ));
+
+        let Ok(Parsed::Menu(menu)) = parse(&["--multi"], Some("a\nb\n")) else {
+            panic!("expected a menu");
+        };
+        assert_eq!(menu.request.questions[0].options.len(), 2);
+        let Ok(Parsed::Menu(menu)) = parse(&["--json", "--timeout=3"], Some(r#"[{"id": "a"}]"#))
+        else {
+            panic!("expected a menu");
+        };
+        assert_eq!(menu.request.timeout, Some(3));
+
+        // nothing on stdin, or a terminal
+        let no_items = "vonalc menu: the menu has no items. \
+                        Give them on stdin or as arguments, or use --text";
+        assert_eq!(parse(&[], Some("")), Err(no_items.into()));
+        assert_eq!(
+            parse(&["--json"], Some("")),
+            Err("vonalc menu: there's no question to ask".into())
+        );
+        assert!(parse(&["--json"], Some("nope"))
+            .unwrap_err()
+            .starts_with("vonalc menu --json: invalid JSON"));
+        assert_eq!(
+            parse(&["--nope"], None),
+            Err("vonalc menu: unknown option --nope, see `vonalc menu --help`".into())
+        );
     }
 
     #[test]
@@ -589,13 +634,19 @@ mod tests {
     fn exit_codes() {
         let args = menu(&["--confirm", "Sure?"]);
         let yes = format_reply(&args, MenuReply::Answered(vec![AnswerValue::Bool(true)]));
-        assert_eq!((yes.stdout.as_str(), yes.code), ("", 0));
+        assert_eq!((yes.stdout.as_str(), yes.exit_code), ("", 0));
         let no = format_reply(&args, MenuReply::Answered(vec![AnswerValue::Bool(false)]));
-        assert_eq!(no.code, 1);
-        assert_eq!(format_reply(&args, MenuReply::Cancelled), Output::exit(1));
-        assert_eq!(format_reply(&args, MenuReply::TimedOut), Output::exit(1));
-        let error = format_reply(&args, MenuReply::Error("broken".into()));
-        assert_eq!((error.stderr.as_str(), error.code), ("vonalc: broken\n", 2));
+        assert_eq!(no.exit_code, 1);
+        assert_eq!(
+            format_reply(&args, MenuReply::Cancelled),
+            PluginOutput::exit(EXIT_CANCELLED)
+        );
+        assert_eq!(
+            format_reply(&args, MenuReply::TimedOut),
+            PluginOutput::exit(EXIT_CANCELLED)
+        );
+        assert_eq!(PluginOutput::error("vonalc: broken").stderr, "vonalc: broken\n");
+        assert_eq!(PluginOutput::error("vonalc: broken").exit_code, EXIT_ERROR);
     }
 
     #[test]
@@ -616,7 +667,7 @@ mod tests {
             AnswerValue::Picked(vec![]),
         ]);
         let output = format_reply(&args, reply);
-        assert_eq!(output.code, 0);
+        assert_eq!(output.exit_code, 0);
         assert_eq!(
             output.stdout,
             "{\"color\":\"red\",\"tags\":[\"x\",\"z\"],\"name\":\"Bob \\\"B\\\"\",\"ok\":false,\"n\":42,\"none\":[]}\n"

@@ -103,11 +103,11 @@ fn start_socket(tx: &mpsc::Sender<UserEvent>) -> Result<(), Box<dyn Error>> {
         match bincode::deserialize(&buffer) {
             Ok(commands) => {
                 let commands: Commands = commands;
-                // a menu answers on the same connection, when the user has answered
+                // a plugin answers its command on the same connection
                 let wants_answer = commands
                     .0
                     .iter()
-                    .any(|command| matches!(command, Command::Menu(_)));
+                    .any(|command| matches!(command, Command::Plugin { .. }));
                 let client = wants_answer.then_some(stream);
                 tx.send(UserEvent::CliCommands(commands, client))?
             }
@@ -256,10 +256,8 @@ fn handle_platform_event(
         _ => {}
     }
 
-    // Escape, `vonalc hide`, toggle or closing the window cancels the menu
-    if !gl_window.should_be_visible() {
-        app.cancel_menu();
-    }
+    // e.g. Escape, `vonalc hide`, toggle or closing the window
+    app.set_window_visible(gl_window.should_be_visible());
 }
 
 fn parse_cli(
@@ -280,15 +278,17 @@ fn parse_cli(
                 gl_window.window().request_redraw();
             }
             Command::Restart => restart(),
-            Command::Menu(request) => {
+            Command::Plugin { name, args, stdin } => {
                 let Some(client) = client.take() else {
                     continue;
                 };
-                app.start_menu(request, plugins::MenuClient::new(client));
-                let was_visible = gl_window.should_be_visible();
-                show_window(gl_window, true);
-                if was_visible {
-                    gl_window.window().focus_window();
+                let client = plugins::PluginClient::new(client);
+                if app.run_plugin_command(&name, args, stdin, client) {
+                    let was_visible = gl_window.should_be_visible();
+                    show_window(gl_window, true);
+                    if was_visible {
+                        gl_window.window().focus_window();
+                    }
                 }
                 gl_window.window().request_redraw();
             }
@@ -407,7 +407,7 @@ enum UserEvent {
     Quit,
     /// egui asked for a repaint from outside a frame
     Repaint,
-    /// The client waits for an answer, if it asked a menu
+    /// The client waits for an answer, if it sent a plugin's command
     CliCommands(Commands, Option<UnixStream>),
     ConfigEvent(ConfigEvent),
 }

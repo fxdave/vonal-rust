@@ -23,13 +23,21 @@ pub enum Command {
     Show,
     Hide,
     Toggle,
-    SetQuery {
-        query: String,
-    },
+    SetQuery { query: String },
     Restart,
-    /// Asks the user, the answer is written back to the client
-    Menu(MenuRequest),
+    /// `vonalc <name> [args…]`: a command of a plugin.
+    /// The client waits for a `PluginReply` on the same connection.
+    Plugin {
+        name: String,
+        args: Vec<String>,
+        /// Only sent when the plugin asked for it with `PluginReply::NeedsStdin`
+        stdin: Option<String>,
+    },
 }
+
+/// The commands of vonal itself. Any other first argument of `vonalc` is a plugin's command.
+#[allow(dead_code)]
+pub const BUILT_IN_COMMANDS: [&str; 5] = ["show", "hide", "toggle", "set_query", "restart"];
 
 fn parse_command(
     command: &str,
@@ -40,7 +48,6 @@ fn parse_command(
         "hide" => Ok(Command::Hide),
         "toggle" => Ok(Command::Toggle),
         "restart" => Ok(Command::Restart),
-        "menu" => Err(CommandParseError::MenuNotFirst),
         "set_query" => Ok(Command::SetQuery {
             query: tokens
                 .next()
@@ -58,12 +65,8 @@ pub struct Commands(pub Vec<Command>);
 
 #[derive(Debug)]
 pub enum CommandParseError {
-    UnknownCommand {
-        command: String,
-    },
+    UnknownCommand { command: String },
     EmptyArgument,
-    /// `menu` takes every argument after it, so it can only be the first command
-    MenuNotFirst,
 }
 
 pub struct CommandParseResult(pub Result<Commands, CommandParseError>);
@@ -83,92 +86,56 @@ impl<'a> FromIterator<&'a str> for CommandParseResult {
     }
 }
 
-/// A menu asked by `vonalc menu`. The answer is sent back on the same connection.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct MenuRequest {
-    /// Asked one after another
-    pub questions: Vec<Question>,
-    /// Cancels the menu after this many seconds
-    pub timeout: Option<u64>,
+/// Exit code of a plugin command that was cancelled, e.g. nobody answered it
+pub const EXIT_CANCELLED: u8 = 1;
+/// Exit code of a plugin command that failed, e.g. the daemon isn't running
+pub const EXIT_ERROR: u8 = 2;
+
+/// The answer to `Command::Plugin`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum PluginReply {
+    /// What `vonalc` prints, and its exit code
+    Output(PluginOutput),
+    /// The plugin needs stdin: the client sends the command again with it
+    NeedsStdin,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum QuestionKind {
-    /// Pick one of the options
-    #[default]
-    Select,
-    /// Pick any number of the options
-    Multi,
-    /// Type some text
-    Text,
-    /// Type some text, which is masked
-    Password,
-    /// Yes or no
-    Confirm,
-    /// Type a number
-    Number,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct Question {
-    pub id: String,
-    pub kind: QuestionKind,
-    pub prompt: String,
-    pub options: Vec<Choice>,
-    /// The preselected options, or the prefilled text
-    pub defaults: Vec<String>,
-    /// An empty answer is not accepted
-    pub required: bool,
-    /// Typed text is accepted as well, not only the options
-    pub allow_text: bool,
-}
-
-/// An option of a question. The label is shown, the value is the answer.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Choice {
-    pub label: String,
-    pub value: String,
+pub struct PluginOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: u8,
 }
 
-impl Choice {
-    /// `label<TAB>value`, or just the text for both
-    #[allow(dead_code)]
-    pub fn parse(line: &str) -> Self {
-        match line.split_once('\t') {
-            Some((label, value)) => Self {
-                label: label.into(),
-                value: value.into(),
-            },
-            None => Self {
-                label: line.into(),
-                value: line.into(),
-            },
+#[allow(dead_code)]
+impl PluginOutput {
+    pub fn exit(exit_code: u8) -> Self {
+        Self {
+            exit_code,
+            ..Default::default()
         }
     }
-}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum MenuReply {
-    /// One answer for each question, in order
-    Answered(Vec<AnswerValue>),
-    /// Escape, hiding the window, or another menu took its place
-    Cancelled,
-    TimedOut,
-    Error(String),
-}
+    pub fn stdout(stdout: String) -> Self {
+        Self {
+            stdout,
+            ..Default::default()
+        }
+    }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum AnswerValue {
-    /// The picked options of a select or multi question
-    Picked(Vec<Pick>),
-    Text(String),
-    Bool(bool),
-    Number(f64),
-}
+    pub fn cancelled() -> Self {
+        Self::exit(EXIT_CANCELLED)
+    }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Pick {
-    /// The index of the option, or `None` for typed text
-    pub index: Option<usize>,
-    pub value: String,
+    /// The message is printed to stderr
+    pub fn error(message: impl Into<String>) -> Self {
+        let mut stderr = message.into();
+        if !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        Self {
+            stderr,
+            ..Self::exit(EXIT_ERROR)
+        }
+    }
 }
