@@ -193,6 +193,8 @@ pub struct ImageMode {
     pub is_dragged: bool,
     /// Where the preview was last shown
     pub preview_rect: Rect,
+    /// How wide the settings were last time, in points
+    settings_width: f32,
 }
 
 impl ImageMode {
@@ -214,6 +216,7 @@ impl ImageMode {
             requested: None,
             is_dragged: false,
             preview_rect: Rect::NOTHING,
+            settings_width: 320.0,
         }
     }
 
@@ -290,8 +293,8 @@ impl ImageMode {
             }
         }
 
-        // the preview has the shape of the image, at most this big
-        let max_size = vec2((ui.available_width() * 0.6).max(100.0), height);
+        // the preview has the shape of the image, as big as the window lets it
+        let max_size = vec2(ui.available_width().max(100.0), height);
         let size = fit(self.settings.aspect(), max_size);
         let pixels_per_point = ui.ctx().pixels_per_point();
         let preview_px = [
@@ -305,40 +308,58 @@ impl ImageMode {
         }
 
         let mut action = None;
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                self.preview_rect = rect;
-                let response = ui.interact(rect, Id::new("math_image_preview"), Sense::click_and_drag());
-                // after the preview: the last one on top gets the drag
-                let corner = Rect::from_center_size(rect.max, Vec2::splat(HANDLE_SIZE * 2.0));
-                let handle = ui
-                    .interact(corner, Id::new("math_image_resize"), Sense::drag())
-                    .on_hover_cursor(CursorIcon::ResizeNwSe);
-                if self.settings.transparent {
-                    checkerboard(ui, rect);
-                }
-                if let Some(texture) = &self.preview {
-                    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                    ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
-                }
-                paint_handle(ui, rect, handle.hovered() || handle.dragged());
-                if handle.dragged() {
-                    if let Some(pointer) = handle.interact_pointer_pos() {
-                        self.settings.shape = Shape::Custom(custom_aspect(pointer - rect.min, max_size));
-                    }
-                }
-                self.is_dragged = handle.dragged();
-                self.handle_input(ui, rect, &response);
-                ui.colored_label(
-                    Color32::from_gray(120),
-                    "Drag or scroll to move, ctrl+scroll to zoom, double click to reset.\nDrag the corner to change the shape.",
-                );
+        // the settings go next to the preview while they fit, else below it.
+        // The preview stays where it is either way, under the dragged corner.
+        let beside = ui.available_width() - size.x - SETTINGS_GAP >= self.settings_width;
+        let mut settings = |mode: &mut Self, ui: &mut Ui| {
+            let response = ui.vertical(|ui| action = mode.show_settings(ui)).response;
+            mode.settings_width = response.rect.width();
+        };
+        if beside {
+            ui.horizontal_top(|ui| {
+                self.show_preview(ui, size, max_size);
+                ui.add_space(SETTINGS_GAP);
+                settings(self, ui);
             });
-            ui.add_space(16.0);
-            ui.vertical(|ui| action = self.show_settings(ui));
-        });
+        } else {
+            self.show_preview(ui, size, max_size);
+            ui.add_space(8.0);
+            settings(self, ui);
+        }
         action
+    }
+
+    /// The preview with its corner, and how to use them
+    fn show_preview(&mut self, ui: &mut Ui, size: Vec2, max_size: Vec2) {
+        ui.vertical(|ui| {
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            self.preview_rect = rect;
+            let response = ui.interact(rect, Id::new("math_image_preview"), Sense::click_and_drag());
+            // after the preview: the last one on top gets the drag
+            let corner = Rect::from_center_size(rect.max, Vec2::splat(HANDLE_SIZE * 2.0));
+            let handle = ui
+                .interact(corner, Id::new("math_image_resize"), Sense::drag())
+                .on_hover_cursor(CursorIcon::ResizeNwSe);
+            if self.settings.transparent {
+                checkerboard(ui, rect);
+            }
+            if let Some(texture) = &self.preview {
+                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+            }
+            paint_handle(ui, rect, handle.hovered() || handle.dragged());
+            if handle.dragged() {
+                if let Some(pointer) = handle.interact_pointer_pos() {
+                    self.settings.shape = Shape::Custom(custom_aspect(pointer - rect.min, max_size));
+                }
+            }
+            self.is_dragged = handle.dragged();
+            self.handle_input(ui, rect, &response);
+            ui.colored_label(
+                Color32::from_gray(120),
+                "Drag or scroll to move, ctrl+scroll to zoom, double click to reset.\nDrag the corner to change the shape.",
+            );
+        });
     }
 
     /// Moves the camera like the window's graph: drag and scroll move,
@@ -459,6 +480,9 @@ impl ImageMode {
         action
     }
 }
+
+/// Between the preview and the settings next to it, in points
+const SETTINGS_GAP: f32 = 16.0;
 
 /// The size of the corner that changes the shape, in points
 const HANDLE_SIZE: f32 = 10.0;
