@@ -14,6 +14,8 @@ mod launcher;
 mod math;
 #[cfg(feature = "pass_plugin")]
 mod pass;
+#[cfg(feature = "plugin_host")]
+mod plugin_host;
 
 pub enum PluginFlowControl {
     /// check other plugins as well
@@ -105,13 +107,15 @@ impl PluginManager {
     }
 
     pub fn configure(&mut self, mut builder: ConfigBuilder) -> Result<ConfigBuilder, ConfigError> {
-        let plugins = builder.get_or_create(
+        let plugins: Vec<String> = builder.get_or_create(
             "plugins",
             vec![
                 #[cfg(feature = "math_plugin")]
                 "math_plugin".to_string(),
                 #[cfg(feature = "pass_plugin")]
                 "pass_plugin".to_string(),
+                #[cfg(feature = "plugin_host")]
+                "plugin_host".to_string(),
                 #[cfg(feature = "launcher_plugin")]
                 "launcher_plugin".to_string(),
             ],
@@ -126,6 +130,8 @@ impl PluginManager {
                     "math_plugin" => self.plugins.push(Box::new(math::Math::new())),
                     #[cfg(feature = "pass_plugin")]
                     "pass_plugin" => self.plugins.push(Box::new(pass::Pass::new())),
+                    #[cfg(feature = "plugin_host")]
+                    "plugin_host" => self.plugins.push(Box::new(plugin_host::PluginHost::new())),
                     #[cfg(feature = "launcher_plugin")]
                     "launcher_plugin" => self.plugins.push(Box::new(launcher::Launcher::new())),
                     plugin_name => return Err(ConfigError::BadEntryError {

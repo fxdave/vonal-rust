@@ -32,6 +32,12 @@ fn main() {
     let (tx, rx) = mpsc::channel();
     let tx_clone = tx.clone();
 
+    // plugins control the window and the query the same way as vonalc
+    let tx_commands = tx.clone();
+    utils::daemon::set_command_handler(move |commands| {
+        let _ = tx_commands.send(UserEvent::CliCommands(Commands(commands)));
+    });
+
     // start listening for vonalc commands
     thread::spawn(move || {
         if let Err(error) = start_socket(&tx_clone) {

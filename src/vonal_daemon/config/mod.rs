@@ -59,6 +59,12 @@ impl ConfigBuilder {
         self.config.get(name).and_then(T::from_config)
     }
 
+    #[cfg_attr(not(feature = "plugin_host"), allow(dead_code))]
+    /// All entries of this level, e.g. of a group
+    pub fn entries(&self) -> &Table {
+        &self.config
+    }
+
     pub fn set<T: ToConfig>(&mut self, name: &str, value: T) {
         self.config.insert(name.to_string(), value.to_config());
     }
@@ -71,7 +77,7 @@ impl ConfigBuilder {
 
     pub fn group(
         &mut self,
-        name: &'static str,
+        name: &str,
         build: impl FnOnce(&mut ConfigBuilder) -> Result<(), ConfigError>,
     ) -> Result<(), ConfigError> {
         let config = self

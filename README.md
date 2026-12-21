@@ -73,6 +73,24 @@ A configurable password manager plugin. It works with every password managers, h
   - the password name is given to the commands as `$PASSWORD_NAME`. The secret to type is the first line printed by `command_show_password` / `command_show_otp`, copying runs `command_copy_password` / `command_copy_otp`.
   - `command_type_password` was removed, typing is built in. An old config is migrated when vonal starts: a customized `command_type_password` is kept as `deprecated_command_type_password` so it isn't lost, and `{name}` in the commands becomes `"$PASSWORD_NAME"`
 
+## plugin_host
+
+Runs plugins written in any language (bash, python, ...). They are programs that talk with vonal
+in JSON lines over stdin and stdout: they get the query, answer with rows and actions, and can
+set the query, copy, run programs, show messages and have their own config.
+
+  - install a plugin: put an executable into `~/.config/vonal/plugins/`, e.g.
+    `cp examples/plugins/todo.py ~/.config/vonal/plugins/`, then `vonalc restart`
+  - or list it in the config: `plugins = [{ name = "notes", command = ["python3", "/path/notes.py"] }]`
+    under `[plugin_host]`
+  - a plugin's settings, with its `prefix`, are under `[plugin_host.settings.<name>]`
+  - examples:
+    - [`bookmarks.sh`](./examples/plugins/bookmarks.sh) (bash + jq): `bm rust` opens or copies a bookmark
+    - [`todo.py`](./examples/plugins/todo.py) (python): `todo buy milk` adds a todo, `todo` lists them
+  - write your own: [docs/plugin-protocol.md](./docs/plugin-protocol.md)
+  - it's in the default `plugins` list before `launcher_plugin`. An existing config has to get
+    `"plugin_host"` in its `plugins` list.
+
 Warning: On update you have to manually enable new plugins.
 
 # CLI
@@ -97,6 +115,7 @@ Open any issues about new ideas. Tell me what plugins would you want to see.
 
 Develop your own plugins, it's easy!
 I put serious effort to make plugins both unlimited and simple.
+In any language with the [plugin_host](./docs/plugin-protocol.md), or in Rust as below.
 
 The GUI is done with [egui](https://github.com/emilk/egui), which is tailored for quick progress.
 
