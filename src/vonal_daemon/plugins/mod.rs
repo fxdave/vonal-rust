@@ -1,4 +1,4 @@
-use std::error::Error;
+use std::{collections::HashMap, error::Error};
 
 use egui::{Context, Ui};
 
@@ -163,6 +163,8 @@ pub struct PluginManager {
     /// Plugins with a command which aren't in the `plugins` of the config,
     /// e.g. it was written before they existed. They only get their commands.
     command_plugins: Vec<Box<dyn Plugin>>,
+    /// the names of `command_plugins`
+    command_plugin_names: Vec<String>,
     /// `None` until it's configured
     config_plugins: Option<Vec<String>>,
     /// the nth plugin returned PluginFlowControl::break during search
@@ -186,11 +188,23 @@ impl PluginManager {
         )?;
 
         if self.config_plugins.as_ref() != Some(&plugins) {
-            self.plugins = Vec::new();
+            // the plugins which stay are kept as they are, e.g. an open menu
+            // isn't cancelled and its typed text doesn't go to the others
+            let mut old: HashMap<String, Box<dyn Plugin>> = HashMap::new();
+            let old_names = self.config_plugins.take().unwrap_or_default();
+            old.extend(old_names.into_iter().zip(self.plugins.drain(..)));
+            old.extend(
+                self.command_plugin_names
+                    .drain(..)
+                    .zip(self.command_plugins.drain(..)),
+            );
 
             for plugin in &plugins {
                 match compiled.iter().find(|(name, _)| name == plugin) {
-                    Some((_, new)) => self.plugins.push(new()),
+                    Some((name, new)) => {
+                        let plugin = old.remove(*name).unwrap_or_else(*new);
+                        self.plugins.push(plugin)
+                    }
                     None => return Err(ConfigError::BadEntryError {
                         name: "plugins",
                         message: Some(format!(
@@ -200,12 +214,16 @@ impl PluginManager {
                 }
             }
 
-            self.command_plugins = compiled
-                .iter()
-                .filter(|(name, _)| !plugins.iter().any(|plugin| plugin == name))
-                .map(|(_, new)| new())
-                .filter(|plugin| plugin.command_name().is_some())
-                .collect();
+            for (name, new) in &compiled {
+                if plugins.iter().any(|plugin| plugin == name) {
+                    continue;
+                }
+                let plugin = old.remove(*name).unwrap_or_else(*new);
+                if plugin.command_name().is_some() {
+                    self.command_plugins.push(plugin);
+                    self.command_plugin_names.push(name.to_string());
+                }
+            }
             self.config_plugins = Some(plugins);
         }
 
@@ -214,6 +232,14 @@ impl PluginManager {
         }
 
         Ok(builder)
+    }
+
+    /// A plugin runs alone now, e.g. an open menu
+    pub fn is_modal(&self) -> bool {
+        self.plugins
+            .iter()
+            .chain(self.command_plugins.iter())
+            .any(|plugin| plugin.is_modal())
     }
 
     fn all_plugins(&mut self) -> impl Iterator<Item = &mut Box<dyn Plugin>> {
@@ -415,5 +441,35 @@ mod tests {
         assert!(output.stdout.starts_with("Usage: vonalc menu"));
         // the items are asked from the client
         assert_eq!(run(&mut manager, "menu", &[]).0, PluginReply::NeedsStdin);
+    }
+
+    #[cfg(feature = "menu_plugin")]
+    #[test]
+    fn an_open_menu_stays_when_the_plugins_change() {
+        let configure = |manager: &mut PluginManager, plugins: &[&str]| {
+            let mut builder = ConfigBuilder::default();
+            let plugins: Vec<String> = plugins.iter().map(|p| p.to_string()).collect();
+            builder.set("plugins", plugins);
+            manager.configure(builder).unwrap();
+        };
+        let mut manager = PluginManager::new();
+        configure(&mut manager, &[]);
+        let (stream, daemon) = UnixStream::pair().unwrap();
+        let mut query = String::new();
+        let mut ctx = CommandContext::new(&mut query);
+        let args = vec!["--".to_string(), "a".to_string(), "b".to_string()];
+        manager.run_command("menu", args, None, PluginClient::new(daemon), &mut ctx);
+        assert!(manager.is_modal());
+
+        // listed now, then not again: the same menu all along
+        configure(&mut manager, &["menu_plugin"]);
+        assert!(manager.is_modal());
+        configure(&mut manager, &[]);
+        assert!(manager.is_modal());
+        // and the script still waits for its answer
+        stream.set_nonblocking(true).unwrap();
+        let mut buffer = [0; 1];
+        let error = (&stream).read(&mut buffer).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
     }
 }

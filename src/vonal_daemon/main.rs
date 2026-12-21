@@ -284,11 +284,9 @@ fn parse_cli(
                 };
                 let client = plugins::PluginClient::new(client);
                 if app.run_plugin_command(&name, args, stdin, client) {
-                    let was_visible = gl_window.should_be_visible();
-                    show_window(gl_window, true);
-                    if was_visible {
-                        gl_window.window().focus_window();
-                    }
+                    // where the user is, like `show`, also from another workspace
+                    bring_window(event_loop, gl_window);
+                    gl_window.window().focus_window();
                 }
                 gl_window.window().request_redraw();
             }

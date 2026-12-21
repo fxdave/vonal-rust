@@ -155,7 +155,12 @@ impl App {
 
             if let Some(error) = monitor_error.as_ref() {
                 self.render_error_screen(ui, error);
-            } else if let Some(error) = self.error.as_ref() {
+            } else if let Some(error) = self
+                .error
+                .as_ref()
+                // a plugin waiting for the user, e.g. a menu, can still be answered
+                .filter(|_| !self.plugin_manager.is_modal())
+            {
                 self.render_error_screen(ui, error);
             } else {
                 self.render_search_screen(ctx, ui, gl_window, &preparation);

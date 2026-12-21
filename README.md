@@ -76,12 +76,12 @@ A configurable password manager plugin. It works with every password managers, h
 ## menu_plugin
 
 A menu for scripts, like `dmenu` or `zenity`: `vonalc menu` asks the user in the window and prints the answer.
-  - trigger: `vonalc menu [OPTIONS] [ITEM ...]`, items are lines of stdin or arguments, `label<TAB>value` shows the label and prints the value
+  - trigger: `vonalc menu [OPTIONS] [ITEM ...]`, items are arguments, or lines of stdin when there are none or `-` is given, `label<TAB>value` shows the label and prints the value
   - shortcuts:
     - typing filters, Enter or click picks, Up, Down, Escape clears the query, then cancels
     - `--multi`: Enter toggles, Ctrl+Enter is done
     - `--json`: Alt+Left goes back
-  - options: `--prompt TEXT`, `--multi`, `--text` (typed text is accepted too), `--password`, `--number`, `--confirm QUESTION`, `--default VALUE` (repeatable with `--multi`), `--required`, `--index` (print the index, `-1` for typed text), `--timeout SECONDS`, `--json`, `--help`
+  - options: `--prompt TEXT`, `--multi`, `--text` (typed text is accepted too; it reads stdin only with `-`), `--password`, `--number`, `--confirm QUESTION` (only Yes or No), `--default VALUE` (repeatable with `--multi`), `--required`, `--index` (print the index, `-1` for typed text), `--timeout SECONDS`, `--json`, `--help`
   - exit status: `0` answered, `1` cancelled (Escape, hidden, timed out, replaced by another menu, or "no" to `--confirm`), `2` error
   - example commands:
     - `printf 'red\ngreen\n' | vonalc menu --prompt 'Color?'` prints the picked color

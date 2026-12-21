@@ -51,6 +51,8 @@ pub struct MenuArgs {
     pub index: bool,
     /// the questions are on stdin, the answers are printed as JSON
     pub json: bool,
+    /// `-` was given: the items are the lines of stdin
+    pub stdin_items: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -139,6 +141,7 @@ fn parse_args(args: &[&str]) -> Result<Parsed, String> {
             option if option.starts_with('-') && option.len() > 1 => {
                 return Err(format!("unknown option {option}, see `vonalc menu --help`"));
             }
+            "-" => menu.stdin_items = true,
             item => items.push(item.to_string()),
         }
     }
@@ -149,10 +152,14 @@ fn parse_args(args: &[&str]) -> Result<Parsed, String> {
     }
     question.kind = match kinds.first() {
         Some(kind) => *kind,
-        None if question.allow_text && items.is_empty() => QuestionKind::Text,
+        None if question.allow_text && items.is_empty() && !menu.stdin_items => QuestionKind::Text,
         None => QuestionKind::Select,
     };
     if question.kind == QuestionKind::Confirm {
+        // only Yes or No can answer it, so `--confirm … && rm` is safe
+        if question.allow_text || !items.is_empty() || menu.stdin_items {
+            return Err("--confirm takes no items and no --text".into());
+        }
         question.options = vec![Choice::parse("Yes\tyes"), Choice::parse("No\tno")];
     }
     question
@@ -172,14 +179,15 @@ fn parse_args(args: &[&str]) -> Result<Parsed, String> {
 }
 
 /// Whether the items of the question are still to be read from stdin
+/// Only a select without items reads them from stdin, like dmenu, or any
+/// question given `-`. So `--text` in a `while read` loop doesn't take the
+/// loop's input.
 fn wants_stdin_items(args: &MenuArgs) -> bool {
     match args.request.questions.as_slice() {
         [question] => {
-            question.options.is_empty()
-                && matches!(
-                    question.kind,
-                    QuestionKind::Select | QuestionKind::Multi | QuestionKind::Text
-                )
+            args.stdin_items
+                || (question.options.is_empty()
+                    && matches!(question.kind, QuestionKind::Select | QuestionKind::Multi))
         }
         _ => false,
     }
@@ -337,6 +345,11 @@ fn parse_json_question(index: usize, spec: &Value) -> Result<Question, String> {
         Some(value) => vec![plain_text(value)],
     };
 
+    let allow_text = boolean("text")?;
+    // only Yes or No can answer it
+    if kind == QuestionKind::Confirm && allow_text {
+        return Err(format!("{} can't be used with a confirm question", at("text")));
+    }
     Ok(Question {
         id: string("id")?.unwrap_or_else(|| index.to_string()),
         prompt: string("prompt")?.unwrap_or_default(),
@@ -348,7 +361,7 @@ fn parse_json_question(index: usize, spec: &Value) -> Result<Question, String> {
         kind,
         defaults,
         required: boolean("required")?,
-        allow_text: boolean("text")?,
+        allow_text,
     })
 }
 
@@ -448,6 +461,27 @@ mod tests {
         Pick {
             index,
             value: value.into(),
+        }
+    }
+
+    #[test]
+    fn text_reads_stdin_only_with_a_dash() {
+        assert!(!wants_stdin_items(&menu(&["--text"])));
+        assert!(!wants_stdin_items(&menu(&["--text", "--prompt", "Name?"])));
+        let with_dash = menu(&["--text", "-"]);
+        assert!(wants_stdin_items(&with_dash));
+        assert_eq!(with_dash.request.questions[0].kind, QuestionKind::Select);
+        assert!(with_dash.request.questions[0].allow_text);
+    }
+
+    #[test]
+    fn confirm_is_only_yes_or_no() {
+        for args in [
+            &["--confirm", "Sure?", "--text"][..],
+            &["--confirm", "Sure?", "foo"],
+            &["--confirm", "Sure?", "-"],
+        ] {
+            assert!(parse_args(args).is_err(), "{args:?}");
         }
     }
 
