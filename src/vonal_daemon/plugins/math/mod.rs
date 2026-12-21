@@ -873,6 +873,20 @@ fn run_python(args: &[String]) -> CommandResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_function_after_a_letter_is_spaced() {
+        if std::process::Command::new("python").arg("--version").output().is_err() {
+            eprintln!("skipped: no python");
+            return;
+        }
+        let unicode = |text| formulas_of(text).unwrap().unicode;
+        // not "isin(x)", which reads like one function
+        assert_eq!(unicode("i * sin(x)"), "i sin(x)");
+        assert_eq!(unicode("x**2 * sin(x)"), "x² sin(x)");
+        assert_eq!(unicode("2 * sin(x)"), "2sin(x)");
+        assert_eq!(unicode("x * y"), "xy");
+    }
     use egui::{pos2, vec2, Event, RawInput, Rect};
 
     #[test]

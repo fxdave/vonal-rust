@@ -141,6 +141,9 @@ class Writer:
             if self.juxtapose(node.left, node.right):
                 # \pi x, not \pix
                 space = " " if self.latex and re.search(r"\\[a-zA-Z]+$", left) and right[0].isalpha() else ""
+                # i sin(x) and x² sin(x), not isin(x), but 2sin(x)
+                if not self.latex and isinstance(node.right, ast.Call) and left[-1] not in "0123456789)":
+                    space = " "
                 return f"{left}{space}{right}", MUL
             return f"{left} \\cdot {right}" if self.latex else f"{left}·{right}", MUL
         if op == "Div":
@@ -159,7 +162,7 @@ class Writer:
         return self.verbatim(ast.unparse(node)), ATOM
 
     def juxtapose(self, left, right):
-        """2x, xy, 2sin(x), x²y or 2(x − 1)(x + 1) are written without a dot"""
+        """2x, xy, 2sin(x), x sin(x), x²y or 2(x − 1)(x + 1) are written without a dot"""
 
         def short_name(node):
             if isinstance(node, ast.Attribute):
