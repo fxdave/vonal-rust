@@ -1,6 +1,6 @@
 use egui::{
     plot::{Corner, Legend, Line, Plot, PlotBounds, PlotPoints, PlotUi},
-    Align, Color32, Layout, Rect, Ui,
+    Align, Color32, Layout, Rect, RichText, Ui,
 };
 use poll_promise::Promise;
 use serde::Deserialize;
@@ -42,6 +42,10 @@ pub struct Math {
     image_settings: ImageSettings,
     /// The height of the graph with its buttons, "Copy image" keeps it
     graph_height: f32,
+    /// The view right after the plot was reset, to know when it moved
+    home_bounds: Option<PlotBounds>,
+    /// The view was moved or zoomed, so "Reset view" shows
+    can_reset: bool,
 }
 
 /// The space on the right of a graph, the same as on the left of the results
@@ -173,6 +177,7 @@ impl Math {
         if self.reset_plot {
             plot = plot.reset();
             self.reset_plot = false;
+            self.home_bounds = None;
         }
         let response = plot.show(ui, |plot_ui| {
             // egui panics when the view gets too big or too small for f64,
@@ -198,6 +203,10 @@ impl Math {
             bounds: *response.transform.bounds(),
             keep_aspect,
         };
+        if self.home_bounds.is_none() {
+            self.home_bounds = Some(view.bounds);
+        }
+        self.can_reset = self.view_moved(&view.bounds);
         self.show_graph_actions(ui, result, view);
         self.graph_height = ui.cursor().top() - top;
 
@@ -228,39 +237,52 @@ impl Math {
         })
     }
 
-    /// The formula in each format, copy image and reset view, under a graph
+    /// Under a graph: first what acts on the graph, then the formula in each format
     fn show_graph_actions(&mut self, ui: &mut Ui, result: &GraphResult, view: GraphView) {
         let python = result.equation.text.clone();
         let (latex, unicode) = match &self.formulas {
             Some(formulas) => (formulas.latex.clone(), formulas.unicode.clone()),
             None => ("…".to_string(), "…".to_string()),
         };
-        let formulas = [("Python", python), ("LaTeX", latex), ("Unicode", unicode)];
+        // Python and LaTeX are code, so they're shown in monospace
+        let formulas = [
+            ("Python", python, true),
+            ("LaTeX", latex, true),
+            ("Unicode", unicode, false),
+        ];
         let mut copy_formula: Option<(&str, String)> = None;
         let (mut copy_image, mut reset_view) = (false, false);
+        ui.add_space(4.0);
         ui.add(
             List::new()
                 .with_initally_selected_row(-1)
                 .with_builder(|ui| {
-                    for (name, text) in &formulas {
+                    ui.row(|ui| {
+                        row_title(ui, "Graph");
+                        copy_image = ui.accent_action("Copy image…").activated;
+                        // only when there is something to reset
+                        if self.can_reset {
+                            reset_view = ui.secondary_action("Reset view").activated;
+                        }
+                    });
+                    // the formulas are a group of their own
+                    ui.passive_row(|ui| ui.add_space(8.0));
+                    for (name, text, monospace) in &formulas {
                         ui.row(|ui| {
                             row_title(ui, name);
                             if ui.secondary_action("Copy").activated {
                                 copy_formula = Some((name, text.clone()));
                             }
                             // what is copied
-                            ui.ui
-                                .colored_label(Color32::from_gray(200), shorten_line(text));
+                            let mut text = RichText::new(shorten_line(text)).color(Color32::from_gray(220));
+                            if *monospace {
+                                // the monospace font looks bigger at the same size
+                                let body = egui::TextStyle::Body.resolve(ui.ui.style()).size;
+                                text = text.monospace().size(body * 0.82);
+                            }
+                            ui.ui.label(text);
                         });
                     }
-                    ui.row(|ui| {
-                        row_title(ui, "Image");
-                        copy_image = ui.secondary_action("Copy image…").activated;
-                    });
-                    ui.row(|ui| {
-                        row_title(ui, "View");
-                        reset_view = ui.secondary_action("Reset").activated;
-                    });
                 }),
         );
         if let Some((name, text)) = copy_formula {
@@ -292,6 +314,19 @@ impl Math {
             ui.ctx().request_repaint();
         }
         self.show_notice(ui);
+    }
+
+    /// Whether the view was moved or zoomed since the plot was reset
+    fn view_moved(&self, bounds: &PlotBounds) -> bool {
+        let Some(home) = &self.home_bounds else {
+            return false;
+        };
+        let differs = |a: f64, b: f64, size: f64| (a - b).abs() > size.abs() * 1e-3;
+        let [w, h] = [home.width(), home.height()];
+        differs(bounds.min()[0], home.min()[0], w)
+            || differs(bounds.max()[0], home.max()[0], w)
+            || differs(bounds.min()[1], home.min()[1], h)
+            || differs(bounds.max()[1], home.max()[1], h)
     }
 
     /// "Copy image": the preview and its settings, instead of the graph
@@ -534,7 +569,7 @@ fn row_title(row: &mut RowUi, title: &str) {
     row.ui
         .allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
             ui.set_min_size(size);
-            ui.colored_label(Color32::from_gray(200), title);
+            ui.colored_label(Color32::from_gray(150), title);
         });
 }
 
@@ -850,5 +885,52 @@ mod tests {
     fn zooming_in_far_doesnt_crash() {
         zoom_many_times("y == log(x)", 2.0);
         zoom_many_times("x**2 + y**2 == 25", 2.0);
+    }
+
+    #[test]
+    fn reset_view_shows_after_moving() {
+        let ctx = egui::Context::default();
+        let mut math = Math::new();
+        math.config_graph.height = 300.0;
+        math.reset_plot = true;
+        let result = GraphResult {
+            equation: Equation::parse("y == x").unwrap(),
+            graphs: vec![Graph {
+                lines: vec![vec![[-10.0, -10.0], [10.0, 10.0]]],
+                ..Default::default()
+            }],
+            region: [-10.0, 10.0, -10.0, 10.0],
+            home: [-10.0, 10.0, -10.0, 10.0],
+            error: None,
+            is_new: true,
+            formulas: None,
+        };
+        let mut frame = |math: &mut Math, events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    math.show_graph(ui, &result);
+                });
+            });
+        };
+        let pointer = || Event::PointerMoved(pos2(400.0, 150.0));
+        // as it was first shown: nothing to reset
+        for _ in 0..3 {
+            frame(&mut math, vec![pointer()]);
+        }
+        assert!(!math.can_reset);
+        // zoomed in: there is
+        frame(&mut math, vec![pointer(), Event::Zoom(2.0)]);
+        frame(&mut math, vec![pointer()]);
+        assert!(math.can_reset);
+        // reset: nothing again
+        math.reset_plot = true;
+        frame(&mut math, vec![pointer()]);
+        frame(&mut math, vec![pointer()]);
+        assert!(!math.can_reset);
     }
 }

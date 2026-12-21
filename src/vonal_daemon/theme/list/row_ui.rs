@@ -62,6 +62,11 @@ impl<'a> RowUi<'a> {
 }
 
 impl<'a> RowUi<'a> {
+    /// The main action of a group, it stands out like a selected choice
+    pub fn accent_action(&mut self, name: &str) -> RowUiAction {
+        self.choice(name, true)
+    }
+
     /// A button of a choice, like a radio button: the selected one stands out
     pub fn choice(&mut self, name: &str, selected: bool) -> RowUiAction {
         let focused = self.focused && self.focused_col == self.col;
