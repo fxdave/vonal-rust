@@ -89,7 +89,8 @@ canvas to draw on, and they run in a sandbox.
   - it can only reach its own data directory. What else it may do is up to you, in
     `[plugin_host.<name>]`: `spawn` (programs it may run), `network`, `read_dirs`, `write_dirs`
   - examples: [`plot`](./examples/plugins/plot-rust) (Rust): `plot sin(x) * x` draws the function,
-    which can be moved and zoomed
+    which can be moved and zoomed; [`color`](./examples/plugins/color-ts) (TypeScript): `color teal`
+    is a color picker
   - write your own: [docs/plugins.md](./docs/plugins.md)
 
 Warning: On update you have to manually enable new plugins.
