@@ -41,8 +41,12 @@ fn main() {
     });
 
     // start listening for config file changes
-    let config_builder = app.configure(ConfigBuilder::new_safe()).unwrap();
-    config_builder.save().unwrap();
+    // a wrong config, e.g. a plugin which isn't installed anymore, is shown
+    // in the window, like when the config is saved
+    match app.configure(ConfigBuilder::new_safe()) {
+        Ok(config_builder) => config_builder.save().unwrap(),
+        Err(error) => app.set_error(Some(describe_config_error(error))),
+    }
     thread::spawn(move || {
         if let Err(error) = start_config_watcher(&tx) {
             tx.send(UserEvent::Quit).unwrap();
@@ -228,23 +232,27 @@ fn handle_platform_event(
                         println!("Config has reloaded");
                         app.set_error(None);
                     }
-                    Err(ConfigError::BadEntryError {
-                        message: Some(message),
-                        ..
-                    }) => app.set_error(Some(message)),
-                    Err(ConfigError::BadEntryError {
-                        name,
-                        message: None,
-                    }) => app.set_error(Some(format!("Wrong config file entry at {name}."))),
-                    Err(ConfigError::ParseError) => {
-                        app.set_error(Some("Config syntax error".to_string()))
-                    }
+                    Err(error) => app.set_error(Some(describe_config_error(error))),
                 }
                 gl_window.window().request_redraw();
             }
             ConfigEvent::None => (),
         },
         _ => {}
+    }
+}
+
+fn describe_config_error(error: ConfigError) -> String {
+    match error {
+        ConfigError::BadEntryError {
+            message: Some(message),
+            ..
+        } => message,
+        ConfigError::BadEntryError {
+            name,
+            message: None,
+        } => format!("Wrong config file entry at {name}."),
+        ConfigError::ParseError => "Config syntax error".to_string(),
     }
 }
 

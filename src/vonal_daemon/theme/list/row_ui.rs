@@ -61,6 +61,7 @@ impl<'a> RowUi<'a> {
     }
 }
 
+#[cfg_attr(not(feature = "plugin_host"), allow(dead_code))]
 impl<'a> RowUi<'a> {
     /// The main action of a group, it stands out like a selected choice
     pub fn accent_action(&mut self, name: &str) -> RowUiAction {
@@ -95,4 +96,3 @@ impl<'a> RowUi<'a> {
 pub struct RowUiAction {
     pub activated: bool,
 }
-

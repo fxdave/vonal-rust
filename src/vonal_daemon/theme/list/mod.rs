@@ -1,3 +1,5 @@
+// the setting controls, which plugins of plugin_host use too
+#[cfg_attr(not(feature = "plugin_host"), allow(dead_code))]
 mod controls;
 mod list_state;
 mod list_ui;

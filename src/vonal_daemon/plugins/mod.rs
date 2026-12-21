@@ -180,6 +180,13 @@ impl PluginManager {
         )?;
 
         if self.config_plugins != plugins {
+            // the new ones first: with an unknown one, nothing changes
+            let mut new: HashMap<&str, Box<dyn Plugin>> = HashMap::new();
+            for name in &plugins {
+                if !self.config_plugins.contains(name) && !new.contains_key(name.as_str()) {
+                    new.insert(name, new_plugin(name)?);
+                }
+            }
             // the plugins which stay are kept as they are, e.g. a WebAssembly
             // plugin isn't loaded again and keeps its state
             let mut old: HashMap<String, Box<dyn Plugin>> = self
@@ -188,8 +195,9 @@ impl PluginManager {
                 .zip(self.plugins.drain(..))
                 .collect();
             for name in &plugins {
-                let plugin = match old.remove(name) {
+                let plugin = match old.remove(name).or_else(|| new.remove(name.as_str())) {
                     Some(plugin) => plugin,
+                    // it's twice in the list
                     None => new_plugin(name)?,
                 };
                 self.plugins.push(plugin);

@@ -274,12 +274,15 @@ impl App {
 
     fn render_error_screen(&self, ui: &mut egui::Ui, error: &String) {
         ui.add_space(15.);
-        ui.horizontal(|ui| {
-            ui.add_space(15.);
-            ui.label(
-                RichText::new(error)
-                    .color(Color32::WHITE)
-                    .font(FontId::proportional(20.)),
+        // a long error, e.g. one which lists plugins, is broken into lines
+        egui::Frame::none().inner_margin(egui::Margin::symmetric(15., 0.)).show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(error)
+                        .color(Color32::WHITE)
+                        .font(FontId::proportional(20.)),
+                )
+                .wrap(true),
             );
         });
         ui.add_space(15.);

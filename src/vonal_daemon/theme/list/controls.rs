@@ -100,7 +100,7 @@ impl<'a> RowUi<'a> {
                 Shape::rect_stroke(
                     rect,
                     Rounding::same(6.0),
-                    Stroke::new(1.0, Color32::from_white_alpha(16)),
+                    Stroke::new(1.0_f32, Color32::from_white_alpha(16)),
                 ),
             ]),
         );
@@ -132,7 +132,7 @@ impl<'a> RowUi<'a> {
                 true => Color32::from_white_alpha(14),
                 false => Color32::from_white_alpha(5),
             };
-            painter.rect(rect, Rounding::same(6.0), fill, Stroke::new(1.0, border));
+            painter.rect(rect, Rounding::same(6.0), fill, Stroke::new(1.0_f32, border));
             // the check box
             let check = Rect::from_center_size(
                 pos2(rect.left() + PADDING + BOX / 2.0 - 2.0, rect.center().y),
@@ -143,13 +143,13 @@ impl<'a> RowUi<'a> {
                 let at = |x: f32, y: f32| check.left_top() + vec2(x, y) * BOX;
                 painter.add(Shape::line(
                     vec![at(0.22, 0.52), at(0.42, 0.72), at(0.78, 0.3)],
-                    Stroke::new(1.8, Color32::WHITE),
+                    Stroke::new(1.8_f32, Color32::WHITE),
                 ));
             } else {
                 painter.rect_stroke(
                     check,
                     Rounding::same(3.0),
-                    Stroke::new(1.0, Color32::from_gray(120)),
+                    Stroke::new(1.0_f32, Color32::from_gray(120)),
                 );
             }
             let text_at = pos2((check.right() + rect.right() - PADDING) / 2.0 + 1.0, rect.center().y);
@@ -171,7 +171,7 @@ impl<'a> RowUi<'a> {
             ui.painter().rect_stroke(
                 rect,
                 Rounding::same(5.0),
-                Stroke::new(1.0, Color32::from_white_alpha(140)),
+                Stroke::new(1.0_f32, Color32::from_white_alpha(140)),
             );
         }
         paint_text(ui, name, rect.center(), Color32::WHITE);
