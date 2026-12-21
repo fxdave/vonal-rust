@@ -134,6 +134,7 @@ fn start_gui(mut app: app::App, rx: mpsc::Receiver<UserEvent>) {
     let (mut gl_window, gl) = windowing::create_display(&event_loop);
     let gl = std::sync::Arc::new(gl);
     let mut egui_glow = egui_glow::EguiGlow::new(&event_loop, gl.clone(), None);
+    egui_glow.egui_ctx.set_fonts(theme::fonts());
 
     // Background work, like a plugin's command, asks egui for a repaint when it's done.
     // That has to wake the event loop, otherwise the result only shows on the next input.
@@ -393,6 +394,9 @@ fn redraw(
     // draw things behind egui here
     egui_glow.paint(gl_window.window());
     // draw things on top of egui here
+
+    // a plugin asked for an image, like of a graph
+    utils::screenshot::handle_request(&gl, &egui_glow.egui_ctx);
     if let Err(error) = gl_window.swap_buffers() {
         eprintln!("Failed to present a frame: {error}");
     }
