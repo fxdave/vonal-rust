@@ -125,6 +125,7 @@ fn start_gui(mut app: app::App, rx: mpsc::Receiver<UserEvent>) {
     let (mut gl_window, gl) = windowing::create_display(&event_loop);
     let gl = std::sync::Arc::new(gl);
     let mut egui_glow = egui_glow::EguiGlow::new(&event_loop, gl.clone(), None);
+    egui_glow.egui_ctx.set_fonts(theme::fonts());
 
     // Background work, like a plugin's command, asks egui for a repaint when it's done.
     // That has to wake the event loop, otherwise the result only shows on the next input.
@@ -359,27 +360,8 @@ fn redraw(
     egui_glow.paint(gl_window.window());
     // draw things on top of egui here
 
-    // a plugin asked for a part of this frame as an image, like a graph
-    if let Some(rect) = utils::screenshot::take(&egui_glow.egui_ctx) {
-        let size = gl_window.window().inner_size();
-        let pixels_per_point = egui_glow.egui_ctx.pixels_per_point();
-        match utils::screenshot::read_png(&gl, rect, pixels_per_point, [size.width, size.height]) {
-            // wl-copy and xclip may take a moment
-            Ok(png) => {
-                std::thread::spawn(move || utils::clipboard::copy_image_to_clipboard(&png));
-            }
-            Err(error) => eprintln!("Couldn't copy the image: {error}"),
-        }
-    }
-    // or something drawn again in its own size
-    if let Some(request) = utils::screenshot::take_image(&egui_glow.egui_ctx) {
-        match utils::screenshot::render_png(&gl, egui_glow.egui_ctx.style(), &request) {
-            Ok(png) => {
-                std::thread::spawn(move || utils::clipboard::copy_image_to_clipboard(&png));
-            }
-            Err(error) => eprintln!("Couldn't make the image: {error}"),
-        }
-    }
+    // a plugin asked for an image, like of a graph
+    utils::screenshot::handle_request(&gl, &egui_glow.egui_ctx);
     if let Err(error) = gl_window.swap_buffers() {
         eprintln!("Failed to present a frame: {error}");
     }

@@ -1,74 +1,112 @@
 //! Makes images of what plugins draw, like graphs.
 //!
-//! egui 0.22 can't take screenshots, so a plugin asks for one, and after the
-//! frame is drawn, but before it's shown, `main.rs` makes it:
-//! - `request`: an area of the window, read back from the GPU
-//! - `request_image`: something drawn again in its own size, into a framebuffer
+//! egui 0.22 can't take screenshots. So a plugin asks for an image with
+//! `request_image`, and after the frame is drawn, `main.rs` calls
+//! `handle_request`, which draws it again with its own egui context and
+//! painter into a framebuffer of the image's size. The window and its
+//! textures aren't touched. The image goes to the clipboard, or back to the
+//! plugin as a preview (`take_preview`).
 
-use egui::{Context, Id, Pos2, Rect, Style, Ui};
+use egui::{Color32, ColorImage, Context, Id, Pos2, Rect, Ui, Visuals};
 use egui_glow::glow::{self, HasContext};
 use std::sync::Arc;
 
-fn id() -> Id {
-    Id::new("vonal_screenshot_request")
+use super::clipboard::copy_image_to_clipboard;
+
+/// Where an image goes
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ImageTarget {
+    /// copied as a PNG
+    Clipboard,
+    /// given back to the plugin, see `take_preview`
+    Preview,
 }
 
-/// Asks for an area (in points) of the next drawn frame to be copied
-pub fn request(ctx: &Context, rect: Rect) {
-    ctx.data_mut(|data| data.insert_temp(id(), rect));
-    ctx.request_repaint();
-}
-
-/// The area asked for, once
-pub fn take(ctx: &Context) -> Option<Rect> {
-    ctx.data_mut(|data| {
-        let rect = data.get_temp::<Rect>(id());
-        data.remove::<Rect>(id());
-        rect
-    })
-}
-
-/// Something to draw into an image of its own size, see `render_png`
+/// Something to draw into an image of its own size
 #[derive(Clone)]
 pub struct ImageRequest {
     /// In pixels
     pub size: [u32; 2],
     /// Bigger is sharper text and thicker lines
     pub pixels_per_point: f32,
+    pub visuals: Visuals,
+    /// `Color32::TRANSPARENT` for a see-through image
+    pub background: Color32,
+    pub target: ImageTarget,
     pub draw: Arc<dyn Fn(&mut Ui) + Send + Sync>,
 }
 
-fn image_id() -> Id {
+fn request_id() -> Id {
     Id::new("vonal_image_request")
 }
 
-/// Asks for an image to be drawn after the next frame
+fn preview_id() -> Id {
+    Id::new("vonal_image_preview")
+}
+
+/// Asks for an image to be drawn after this frame.
+/// A newer request replaces one that wasn't drawn yet.
 pub fn request_image(ctx: &Context, request: ImageRequest) {
-    ctx.data_mut(|data| data.insert_temp(image_id(), request));
+    ctx.data_mut(|data| data.insert_temp(request_id(), request));
     ctx.request_repaint();
 }
 
-/// The image asked for, once
-pub fn take_image(ctx: &Context) -> Option<ImageRequest> {
+/// The preview drawn for the last `ImageTarget::Preview` request, once
+pub fn take_preview(ctx: &Context) -> Option<ColorImage> {
+    take::<ColorImage>(ctx, preview_id())
+}
+
+fn take<T: 'static + Clone + Send + Sync>(ctx: &Context, id: Id) -> Option<T> {
     ctx.data_mut(|data| {
-        let request = data.get_temp::<ImageRequest>(image_id());
-        data.remove::<ImageRequest>(image_id());
-        request
+        let value = data.get_temp::<T>(id);
+        data.remove::<T>(id);
+        value
     })
 }
 
-/// Draws the request with its own egui and painter into a framebuffer, so the
-/// window and its textures aren't touched, and returns a PNG.
-pub fn render_png(
-    gl: &Arc<glow::Context>,
-    style: Arc<Style>,
-    request: &ImageRequest,
-) -> Result<Vec<u8>, String> {
+/// Draws the image asked for in this frame, if any. Call it after egui
+/// painted the frame, while the GL context is current.
+pub fn handle_request(gl: &Arc<glow::Context>, ctx: &Context) {
+    let Some(request) = take::<ImageRequest>(ctx, request_id()) else {
+        return;
+    };
     let [width, height] = request.size;
+    let rgba = match render_rgba(gl, &request) {
+        Ok(rgba) => rgba,
+        Err(error) => {
+            eprintln!("Couldn't make the image: {error}");
+            return;
+        }
+    };
+    match request.target {
+        ImageTarget::Clipboard => match encode_png(&rgba, width, height) {
+            // wl-copy and xclip may take a moment
+            Ok(png) => {
+                std::thread::spawn(move || copy_image_to_clipboard(&png));
+            }
+            Err(error) => eprintln!("Couldn't make the image: {error}"),
+        },
+        ImageTarget::Preview => {
+            let image =
+                ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba);
+            ctx.data_mut(|data| data.insert_temp(preview_id(), image));
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// Draws the request into a framebuffer. Returns RGBA rows from the top,
+/// not premultiplied.
+fn render_rgba(gl: &Arc<glow::Context>, request: &ImageRequest) -> Result<Vec<u8>, String> {
+    let [width, height] = request.size;
+    if width == 0 || height == 0 {
+        return Err("the image has no size".into());
+    }
     let pixels_per_point = request.pixels_per_point;
-    let background = style.visuals.extreme_bg_color;
+    let background = request.background;
     let ctx = Context::default();
-    ctx.set_style(style);
+    ctx.set_fonts(crate::theme::fonts());
+    ctx.set_visuals(request.visuals.clone());
     let size_in_points = egui::vec2(width as f32, height as f32) / pixels_per_point;
     let run = || {
         let input = egui::RawInput {
@@ -103,8 +141,16 @@ pub fn render_png(
             glow::UNSIGNED_BYTE,
             None,
         );
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MIN_FILTER,
+            glow::LINEAR as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MAG_FILTER,
+            glow::LINEAR as i32,
+        );
         let framebuffer = gl.create_framebuffer()?;
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
         gl.framebuffer_texture_2d(
@@ -114,7 +160,8 @@ pub fn render_png(
             Some(texture),
             0,
         );
-        let pixels = if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+        let pixels = if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE
+        {
             Err("the framebuffer for the image can't be made".to_string())
         } else {
             gl.disable(glow::SCISSOR_TEST);
@@ -123,7 +170,12 @@ pub fn render_png(
             gl.clear(glow::COLOR_BUFFER_BIT);
             egui_glow::Painter::new(gl.clone(), "", None).map(|mut painter| {
                 let size = [width, height];
-                painter.paint_and_update_textures(size, pixels_per_point, &[], &first.textures_delta);
+                painter.paint_and_update_textures(
+                    size,
+                    pixels_per_point,
+                    &[],
+                    &first.textures_delta,
+                );
                 painter.paint_and_update_textures(
                     size,
                     pixels_per_point,
@@ -142,30 +194,7 @@ pub fn render_png(
         gl.disable(glow::SCISSOR_TEST);
         pixels?
     };
-    encode_png(&flip_and_make_opaque(&pixels, width as usize), width, height)
-}
-
-/// Reads an area of the drawn frame as a PNG.
-/// `framebuffer` is the size of the window in pixels.
-pub fn read_png(
-    gl: &glow::Context,
-    rect: Rect,
-    pixels_per_point: f32,
-    framebuffer: [u32; 2],
-) -> Result<Vec<u8>, String> {
-    let [fb_width, fb_height] = framebuffer.map(|v| v as i32);
-    let x = ((rect.min.x * pixels_per_point).round() as i32).clamp(0, fb_width);
-    let y = ((rect.min.y * pixels_per_point).round() as i32).clamp(0, fb_height);
-    let width = ((rect.width() * pixels_per_point).round() as i32).min(fb_width - x);
-    let height = ((rect.height() * pixels_per_point).round() as i32).min(fb_height - y);
-    if width <= 0 || height <= 0 {
-        return Err(format!("nothing to copy in {rect:?}"));
-    }
-
-    // GL counts rows from the bottom
-    let pixels = read_rgba(gl, [x, fb_height - y - height], [width, height]);
-    let image = flip_and_make_opaque(&pixels, width as usize);
-    encode_png(&image, width as u32, height as u32)
+    Ok(flip_and_unmultiply(&pixels, width as usize))
 }
 
 /// RGBA pixels of the bound framebuffer, rows from the bottom up
@@ -187,12 +216,19 @@ fn read_rgba(gl: &glow::Context, [x, y]: [i32; 2], [width, height]: [i32; 2]) ->
     pixels
 }
 
-/// GL gives rows from the bottom up. The window may be see-through, but a
-/// copied image is better without that.
-fn flip_and_make_opaque(pixels: &[u8], width: usize) -> Vec<u8> {
+/// GL gives rows from the bottom up, with colors premultiplied by alpha.
+/// PNG wants rows from the top, and colors without alpha in them.
+fn flip_and_unmultiply(pixels: &[u8], width: usize) -> Vec<u8> {
     let mut image: Vec<u8> = pixels.chunks(width * 4).rev().flatten().copied().collect();
     for pixel in image.chunks_mut(4) {
-        pixel[3] = 255;
+        let alpha = pixel[3] as u32;
+        if alpha == 0 {
+            pixel.copy_from_slice(&[0, 0, 0, 0]);
+        } else if alpha < 255 {
+            for channel in &mut pixel[..3] {
+                *channel = (*channel as u32 * 255 / alpha).min(255) as u8;
+            }
+        }
     }
     image
 }
@@ -213,10 +249,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn flips_rows_and_makes_opaque() {
-        // 1x2: bottom row red and half see-through, top row blue
-        let pixels = [255, 0, 0, 128, 0, 0, 255, 255];
-        assert_eq!(flip_and_make_opaque(&pixels, 1), vec![0, 0, 255, 255, 255, 0, 0, 255]);
+    fn flips_rows() {
+        // 1x2: bottom row red, top row blue
+        let pixels = [255, 0, 0, 255, 0, 0, 255, 255];
+        assert_eq!(
+            flip_and_unmultiply(&pixels, 1),
+            vec![0, 0, 255, 255, 255, 0, 0, 255]
+        );
+    }
+
+    #[test]
+    fn unmultiplies_alpha() {
+        // half see-through red, premultiplied
+        assert_eq!(
+            flip_and_unmultiply(&[128, 0, 0, 128], 1),
+            vec![255, 0, 0, 128]
+        );
+        assert_eq!(flip_and_unmultiply(&[9, 9, 9, 0], 1), vec![0, 0, 0, 0]);
     }
 
     #[test]

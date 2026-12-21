@@ -147,6 +147,14 @@ def make_lambda(mode, body, bound=()):
         body=body)
 
 
+def pretty(node):
+    """The equation for people, like y = x², when formula.py is there too"""
+    try:
+        return Writer(False, plain=True).text(node)
+    except Exception:
+        return ast.unparse(node)
+
+
 def evaluate(node):
     tree = ast.fix_missing_locations(ast.Expression(body=node))
     return eval(compile(tree, "<equation>", "eval"), ns)
@@ -162,7 +170,7 @@ def equations_of(expression):
             if kind is None:
                 return None
             mode, body = kind
-            items.append((ast.unparse(element), mode, evaluate(make_lambda(mode, body))))
+            items.append((pretty(element), mode, evaluate(make_lambda(mode, body))))
         return items
     if isinstance(tree, (ast.ListComp, ast.GeneratorExp, ast.SetComp)):
         kind = classify(tree.elt)
@@ -177,7 +185,7 @@ def equations_of(expression):
                           values=[ast.Name(id=b, ctx=ast.Load()) for b in bound])
         element = ast.Tuple(elts=[make_lambda(mode, body, bound), values], ctx=ast.Load())
         comprehension = ast.ListComp(elt=element, generators=tree.generators)
-        label = ast.unparse(tree.elt)
+        label = pretty(tree.elt)
         # the legend shows the loop variables the equation uses
         used = names(tree.elt)
         items = []
@@ -189,7 +197,7 @@ def equations_of(expression):
     if kind is None:
         return None
     mode, body = kind
-    return [(ast.unparse(tree), mode, evaluate(make_lambda(mode, body)))]
+    return [(pretty(tree), mode, evaluate(make_lambda(mode, body)))]
 
 
 def grid_size(x0, x1, y0, y1, long):

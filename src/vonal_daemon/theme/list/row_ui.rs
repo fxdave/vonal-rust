@@ -61,6 +61,32 @@ impl<'a> RowUi<'a> {
     }
 }
 
+impl<'a> RowUi<'a> {
+    /// A button of a choice, like a radio button: the selected one stands out
+    pub fn choice(&mut self, name: &str, selected: bool) -> RowUiAction {
+        let focused = self.focused && self.focused_col == self.col;
+        let bg = match (selected, focused) {
+            (true, true) => Color32::from_rgba_unmultiplied(100, 180, 255, 110),
+            (true, false) => Color32::from_rgba_unmultiplied(100, 180, 255, 70),
+            (false, true) => Color32::from_white_alpha(16),
+            (false, false) => Color32::from_white_alpha(8),
+        };
+        let fg = match selected || focused {
+            true => Color32::from_gray(255),
+            false => Color32::from_gray(170),
+        };
+        self.col += 1;
+        let activated = self
+            .ui
+            .scope(|ui| {
+                ui.visuals_mut().override_text_color = Some(fg);
+                ui.add(Button::new(name).fill(bg)).clicked() || (focused && self.enter_pressed)
+            })
+            .inner;
+        RowUiAction { activated }
+    }
+}
+
 pub struct RowUiAction {
     pub activated: bool,
 }

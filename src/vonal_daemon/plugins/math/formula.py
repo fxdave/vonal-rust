@@ -1,10 +1,11 @@
 # Writes a python expression as LaTeX or Unicode math, for "Copy formula".
-# Arguments: format ("latex" or "unicode") expression. Prints the result.
+# Arguments: format ("latex", "unicode" or "all") expression. Prints the result,
+# or for "all" a JSON object with both.
 #   y == 3**x               ->  y = 3^{x}                  /  y = 3ˣ
 #   x**2 + y**2 == 25       ->  x^{2} + y^{2} = 25         /  x² + y² = 25
 #   [y == x**i for i in range(1, 5)]
 #                           ->  y = x^{i},\quad i = 1, \ldots, 4  /  y = xⁱ,  i = 1, …, 4
-import ast, re, sys
+import ast, json, re, sys
 
 GREEK = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota",
          "kappa", "lambda", "mu", "nu", "xi", "pi", "rho", "sigma", "tau", "upsilon",
@@ -17,6 +18,8 @@ ALIASES = {"lam": "lambda", "lamda": "lambda", "inf": "infty", "tau": "tau"}
 SUPERSCRIPT = dict(zip("0123456789+-−=()abcdefghijklmnoprstuvwxyzABDEGHIJKLMNOPRTUVWαβγδεθιφχ.",
                        "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻⁼⁽⁾ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻᴬᴮᴰᴱᴳᴴᴵᴶᴷᴸᴹᴺᴼᴾᴿᵀᵁⱽᵂᵅᵝᵞᵟᵋᶿᶥᵠᵡ·"))
 SUBSCRIPT = dict(zip("0123456789+-−=()aehijklmnoprstuvx", "₀₁₂₃₄₅₆₇₈₉₊₋₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ"))
+# vonal draws text with fonts which only have these: digits
+PLAIN_SCRIPT = set("0123456789")
 
 # python function: (latex, unicode)
 FUNCTIONS = {
@@ -35,8 +38,10 @@ COMPARE, OR, AND, NOT, ADD, MUL, UNARY, POW, ATOM = range(9)
 
 
 class Writer:
-    def __init__(self, latex):
+    def __init__(self, latex, plain=False):
         self.latex = latex
+        # only superscripts and subscripts of PLAIN_SCRIPT, for vonal's own fonts
+        self.plain = plain
 
     def __call__(self, node):
         """(text, precedence)"""
@@ -101,12 +106,12 @@ class Writer:
 
     def superscript(self, text):
         text = text.replace(" ", "")
-        if text and all(c in SUPERSCRIPT for c in text):
+        if text and all(c in SUPERSCRIPT and (not self.plain or c in PLAIN_SCRIPT) for c in text):
             return "".join(SUPERSCRIPT[c] for c in text)
         return None
 
     def subscript(self, text):
-        if text and all(c in SUBSCRIPT for c in text):
+        if text and all(c in SUBSCRIPT and (not self.plain or c in PLAIN_SCRIPT) for c in text):
             return "".join(SUBSCRIPT[c] for c in text)
         return None
 
@@ -262,12 +267,25 @@ class Writer:
         return function + self.paren(arguments), ATOM
 
     # lists of equations
-    def w_List(self, node):
-        joiner = ",\\quad " if self.latex else ",  "
-        return joiner.join(self.text(e) for e in node.elts), COMPARE
+    def w_List(self, node, brackets=("[", "]")):
+        if node.elts and all(isinstance(e, ast.Compare) for e in node.elts):
+            joiner = ",\\quad " if self.latex else ",  "
+            return joiner.join(self.text(e) for e in node.elts), COMPARE
+        # values, like the set in `i in {1, 2}`
+        inner = ", ".join(self.text(e) for e in node.elts)
+        if len(node.elts) == 1 and brackets[0] == "(":
+            inner += ","
+        left, right = brackets
+        if self.latex:
+            left, right = left.replace("{", "\\{"), right.replace("}", "\\}")
+            return f"\\left{left}{inner}\\right{right}", ATOM
+        return left + inner + right, ATOM
 
-    w_Tuple = w_List
-    w_Set = w_List
+    def w_Tuple(self, node):
+        return self.w_List(node, ("(", ")"))
+
+    def w_Set(self, node):
+        return self.w_List(node, ("{", "}"))
 
     def w_ListComp(self, node):
         joiner = ",\\quad " if self.latex else ",  "
@@ -317,14 +335,19 @@ class Writer:
 
 
 def convert(form, expression):
+    """form is latex, unicode, or plain: unicode which vonal's fonts can show"""
     tree = ast.parse(expression.strip(), mode="eval").body
-    return Writer(form == "latex").text(tree)
+    return Writer(form == "latex", form == "plain").text(tree)
 
 
-if __name__ == "__main__":
+# graph.py uses this file too, with AS_LIBRARY set
+if __name__ == "__main__" and not globals().get("AS_LIBRARY"):
     form, expression = sys.argv[1:3]
     try:
-        print(convert(form, expression))
+        if form == "all":
+            print(json.dumps({f: convert(f, expression) for f in ("latex", "unicode", "plain")}))
+        else:
+            print(convert(form, expression))
     except SyntaxError as e:
         sys.stderr.write(f"{e.msg}\n")
         sys.exit(1)

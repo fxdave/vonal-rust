@@ -3,9 +3,9 @@ use egui::{
     Align, Color32, Layout, Rect, Ui,
 };
 use poll_promise::Promise;
+use serde::Deserialize;
 use std::{
     process::{Command, Stdio},
-    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -13,15 +13,14 @@ use std::{
 use super::{Plugin, PluginContext};
 use crate::{
     config::{ConfigBuilder, ConfigError},
-    theme::list::{List, RowUi},
-    utils::{
-        clipboard::copy_to_clipboard,
-        screenshot::{self, ImageRequest},
-    },
+    theme::list::{List, ListState, RowUi},
+    utils::{clipboard::copy_to_clipboard, screenshot::ImageTarget},
 };
 
 mod graph;
+mod image;
 use graph::{Equation, EquationKind, Graph, Samples};
+use image::{ImageAction, ImageMode, ImageSettings};
 
 #[derive(Default)]
 pub struct Math {
@@ -35,6 +34,14 @@ pub struct Math {
     config_graph: GraphConfig,
     /// Like "Copied", shown for a moment under a graph
     notice: Option<(String, Instant)>,
+    /// The equation as LaTeX and Unicode, made when it's shown first
+    formulas: Option<Formulas>,
+    /// "Copy image" is open instead of the graph
+    image_mode: Option<ImageMode>,
+    /// The last image settings, the next copy starts with them
+    image_settings: ImageSettings,
+    /// The height of the graph with its buttons, "Copy image" keeps it
+    graph_height: f32,
 }
 
 /// The space on the right of a graph, the same as on the left of the results
@@ -43,22 +50,14 @@ const RIGHT_PADDING: f32 = 15.0;
 /// The python program which writes formulas as LaTeX or Unicode
 const FORMULA_PROGRAM: &str = include_str!("formula.py");
 
-/// "Copy formula" buttons: the name and the format of formula.py, None is as typed
-const FORMULA_FORMATS: [(&str, Option<&str>); 3] = [
-    ("Python", None),
-    ("LaTeX", Some("latex")),
-    ("Unicode", Some("unicode")),
-];
-
-/// "Copy image" buttons with their sizes in pixels
-const IMAGE_SIZES: [(&str, [u32; 2]); 3] = [
-    ("16:9", [1920, 1080]),
-    ("4:3", [1600, 1200]),
-    ("1:1", [1200, 1200]),
-];
-
-/// Images are drawn twice as big as on a normal screen, so text stays readable
-const IMAGE_PIXELS_PER_POINT: f32 = 2.0;
+/// An equation written for people, by formula.py
+#[derive(Clone, Debug, Deserialize)]
+struct Formulas {
+    latex: String,
+    unicode: String,
+    /// Unicode that vonal's fonts can show, x^i instead of xⁱ
+    plain: String,
+}
 
 /// Where a graph is on the screen and what it shows
 #[derive(Clone, Copy)]
@@ -114,6 +113,8 @@ struct GraphResult {
     error: Option<String>,
     /// False for results of zoom and pan
     is_new: bool,
+    /// Only for new equations
+    formulas: Option<Formulas>,
 }
 
 impl GraphResult {
@@ -146,6 +147,11 @@ impl Math {
     }
 
     fn show_graph(&mut self, ui: &mut Ui, result: &GraphResult) -> Option<Job> {
+        if self.image_mode.is_some() {
+            self.show_image_mode(ui);
+            return None;
+        }
+        let top = ui.cursor().top();
         let [x0, x1, y0, y1] = result.home;
         let kinds = result.kinds();
         let mut plot = Plot::new("math_graph")
@@ -176,7 +182,13 @@ impl Math {
                     plot_ui.set_plot_bounds(safe);
                 }
             }
-            add_lines(plot_ui, &result.graphs);
+            add_lines(
+                plot_ui,
+                &result.graphs,
+                &COLORS,
+                2.0,
+                result.graphs.len() > 1,
+            );
         });
         if let Some(error) = &result.error {
             ui.colored_label(Color32::from_white_alpha(64), error);
@@ -187,6 +199,7 @@ impl Math {
             keep_aspect,
         };
         self.show_graph_actions(ui, result, view);
+        self.graph_height = ui.cursor().top() - top;
 
         // sample again when the view moved away from the sampled area
         let dragging = ui.input(|i| i.pointer.any_down());
@@ -215,79 +228,101 @@ impl Math {
         })
     }
 
-    /// Copy formula, copy image and reset view, under a graph
+    /// The formula in each format, copy image and reset view, under a graph
     fn show_graph_actions(&mut self, ui: &mut Ui, result: &GraphResult, view: GraphView) {
-        let mut formula: Option<(&str, Option<&str>)> = None;
-        // None: as it's shown
-        let mut image: Option<(&str, Option<[u32; 2]>)> = None;
-        let mut reset_view = false;
+        let python = result.equation.text.clone();
+        let (latex, unicode) = match &self.formulas {
+            Some(formulas) => (formulas.latex.clone(), formulas.unicode.clone()),
+            None => ("…".to_string(), "…".to_string()),
+        };
+        let formulas = [("Python", python), ("LaTeX", latex), ("Unicode", unicode)];
+        let mut copy_formula: Option<(&str, String)> = None;
+        let (mut copy_image, mut reset_view) = (false, false);
         ui.add(
             List::new()
                 .with_initally_selected_row(-1)
                 .with_builder(|ui| {
-                    ui.row(|ui| {
-                        row_title(ui, "Copy formula");
-                        for (name, format) in FORMULA_FORMATS {
-                            if ui.secondary_action(name).activated {
-                                formula = Some((name, format));
+                    for (name, text) in &formulas {
+                        ui.row(|ui| {
+                            row_title(ui, name);
+                            if ui.secondary_action("Copy").activated {
+                                copy_formula = Some((name, text.clone()));
                             }
-                        }
+                            // what is copied
+                            ui.ui
+                                .colored_label(Color32::from_gray(200), shorten_line(text));
+                        });
+                    }
+                    ui.row(|ui| {
+                        row_title(ui, "Image");
+                        copy_image = ui.secondary_action("Copy image…").activated;
                     });
                     ui.row(|ui| {
-                        row_title(ui, "Copy image");
-                        if ui.secondary_action("As shown").activated {
-                            image = Some(("as shown", None));
-                        }
-                        for (name, size) in IMAGE_SIZES {
-                            if ui.secondary_action(name).activated {
-                                image = Some((name, Some(size)));
-                            }
-                        }
-                    });
-                    ui.row(|ui| {
-                        reset_view = ui.secondary_action("Reset view").activated;
+                        row_title(ui, "View");
+                        reset_view = ui.secondary_action("Reset").activated;
                     });
                 }),
         );
-        if let Some((name, format)) = formula {
-            let text = result.equation.text.clone();
-            match format {
-                None => copy_to_clipboard(&text),
-                Some(format) => {
-                    // python writes it, without waiting for it here
-                    thread::spawn(move || {
-                        let args = [FORMULA_PROGRAM.to_string(), format.to_string(), text];
-                        let output = run_python(&args);
-                        match output.stdout.trim_end() {
-                            "" => eprintln!("Couldn't write the formula: {}", output.stderr),
-                            written => copy_to_clipboard(written),
-                        }
-                    });
-                }
-            }
+        if let Some((name, text)) = copy_formula {
+            copy_to_clipboard(&text);
             self.notice = Some((format!("{name} copied"), Instant::now()));
         }
-        if let Some((name, size)) = image {
-            // it's made after this frame is drawn, see main.rs
-            match size {
-                None => screenshot::request(ui.ctx(), view.rect),
-                Some(size) => screenshot::request_image(
-                    ui.ctx(),
-                    ImageRequest {
-                        size,
-                        pixels_per_point: IMAGE_PIXELS_PER_POINT,
-                        draw: image_of(result.graphs.clone(), view),
-                    },
-                ),
-            }
-            self.notice = Some((format!("Image copied ({name})"), Instant::now()));
+        if copy_image {
+            let title = self
+                .formulas
+                .as_ref()
+                .map_or_else(|| result.equation.text.clone(), |f| f.plain.clone());
+            self.image_mode = Some(ImageMode::new(
+                result.graphs.clone(),
+                view,
+                title,
+                self.image_settings,
+            ));
+            // the settings start without a selected row
+            ListState::reset(ui.ctx(), -1);
         }
         if reset_view {
             // the plot goes back to the first view, and it's sampled again
             self.reset_plot = true;
             ui.ctx().request_repaint();
         }
+        self.show_notice(ui);
+    }
 
+    /// "Copy image": the preview and its settings, instead of the graph
+    fn show_image_mode(&mut self, ui: &mut Ui) {
+        let Some(mode) = &mut self.image_mode else {
+            return;
+        };
+        let top = ui.cursor().top();
+        match mode.show(ui, self.config_graph.height) {
+            Some(ImageAction::Copy) => {
+                let size = mode.size();
+                mode.request(ui, ImageTarget::Clipboard, size);
+                self.image_settings = mode.settings;
+                self.notice = Some((
+                    format!("Image copied ({}×{})", size[0], size[1]),
+                    Instant::now(),
+                ));
+            }
+            Some(ImageAction::Back) => {
+                self.image_settings = mode.settings;
+                self.image_mode = None;
+                ListState::reset(ui.ctx(), -1);
+                ui.ctx().request_repaint();
+            }
+            None => {}
+        }
+        self.show_notice(ui);
+        // as tall as the graph was, so the window doesn't change its size
+        let used = ui.cursor().top() - top;
+        if used < self.graph_height {
+            ui.add_space(self.graph_height - used);
+        }
+    }
+
+    /// Like "LaTeX copied", for a moment
+    fn show_notice(&mut self, ui: &mut Ui) {
         const NOTICE_TIME: Duration = Duration::from_secs(2);
         if let Some((text, at)) = &self.notice {
             match NOTICE_TIME.checked_sub(at.elapsed()) {
@@ -326,11 +361,20 @@ impl Plugin for Math {
             };
             self.start(ui.ctx().clone(), job);
             self.previous_query = Some(ctx.query.clone());
+            // a new query closes "Copy image" and forgets the old formulas
+            self.image_mode = None;
+            self.formulas = None;
         }
 
         if let Some(result) = self.promise.as_ref().and_then(|p| p.ready()) {
-            if let MathResult::Graph(GraphResult { is_new: true, .. }) = result {
+            if let MathResult::Graph(GraphResult {
+                is_new: true,
+                formulas,
+                ..
+            }) = result
+            {
                 self.reset_plot = true;
+                self.formulas = formulas.clone();
             }
             self.result = Some(result.clone());
             self.promise = None;
@@ -453,16 +497,16 @@ fn bounds_to_region(bounds: &PlotBounds) -> [f64; 4] {
     [x0, x1, y0, y1]
 }
 
-/// The lines of the equations, each equation in its own color
-fn add_lines(plot_ui: &mut PlotUi, graphs: &[Graph]) {
-    let has_legend = graphs.len() > 1;
+/// The lines of the equations, each equation in its own color.
+/// `named` lines show up in the legend.
+fn add_lines(plot_ui: &mut PlotUi, graphs: &[Graph], colors: &[Color32], width: f32, named: bool) {
     for (i, graph) in graphs.iter().enumerate() {
-        let color = COLORS[i % COLORS.len()];
-        let name = graph.label.as_deref().filter(|_| has_legend);
+        let color = colors[i % colors.len()];
+        let name = graph.label.as_deref().filter(|_| named);
         for line in &graph.lines {
             let mut line = Line::new(PlotPoints::new(line.clone()))
                 .color(color)
-                .width(2.0_f32);
+                .width(width);
             if let Some(name) = name {
                 line = line.name(name);
             }
@@ -470,41 +514,6 @@ fn add_lines(plot_ui: &mut PlotUi, graphs: &[Graph]) {
         }
     }
 }
-
-/// Draws the graph again for an image, with the same view but its own size
-fn image_of(graphs: Vec<Graph>, view: GraphView) -> Arc<dyn Fn(&mut Ui) + Send + Sync> {
-    Arc::new(move |ui: &mut Ui| {
-        let mut plot = Plot::new("math_graph_image")
-            .width(ui.available_width())
-            .height(ui.available_height())
-            .allow_drag(false)
-            .allow_zoom(false)
-            .allow_scroll(false)
-            .allow_boxed_zoom(false)
-            .allow_double_click_reset(false)
-            // no coordinates under the mouse
-            .show_x(false)
-            .show_y(false);
-        if view.keep_aspect {
-            plot = plot.data_aspect(1.0);
-        }
-        if graphs.len() > 1 {
-            plot = plot.legend(Legend::default().position(Corner::LeftTop));
-        }
-        let bounds = if view.keep_aspect {
-            // the window is wide, so its view is too: the image keeps its height
-            // and gets as wide as its own shape
-            fit_height(view.bounds, ui.available_width() / ui.available_height())
-        } else {
-            view.bounds
-        };
-        plot.show(ui, |plot_ui| {
-            plot_ui.set_plot_bounds(bounds);
-            add_lines(plot_ui, &graphs);
-        });
-    })
-}
-
 /// The same height and center, with the width for `aspect` (width / height)
 fn fit_height(bounds: PlotBounds, aspect: f32) -> PlotBounds {
     let [x0, y0] = bounds.min();
@@ -517,10 +526,32 @@ fn fit_height(bounds: PlotBounds, aspect: f32) -> PlotBounds {
 /// The title of a row of buttons, as wide in every row, so the buttons line up
 fn row_title(row: &mut RowUi, title: &str) {
     let size = egui::vec2(90.0, row.ui.spacing().interact_size.y);
-    row.ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
-        ui.set_min_size(size);
-        ui.colored_label(Color32::from_gray(200), title);
-    });
+    row.ui
+        .allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+            ui.set_min_size(size);
+            ui.colored_label(Color32::from_gray(200), title);
+        });
+}
+
+/// Formulas are shown in one line, so a long one is cut
+fn shorten_line(text: &str) -> String {
+    const MAX_CHARS: usize = 120;
+    let line = text.lines().next().unwrap_or_default();
+    match line.char_indices().nth(MAX_CHARS) {
+        Some((at, _)) => format!("{} …", &line[..at]),
+        None if text.lines().count() > 1 => format!("{line} …"),
+        None => line.to_string(),
+    }
+}
+
+/// LaTeX and Unicode of an expression, None if formula.py can't write it
+fn formulas_of(text: &str) -> Option<Formulas> {
+    let output = run_python(&[
+        FORMULA_PROGRAM.to_string(),
+        "all".to_string(),
+        text.to_string(),
+    ]);
+    serde_json::from_str(&output.stdout).ok()
 }
 
 /// A long result would make the window huge, so only its start is shown.
@@ -612,8 +643,13 @@ impl Job {
                     EquationKind::XOfY => ([y0, y1], [x0, x1]),
                     _ => ([x0, x1], [y0, y1]),
                 };
+                // formula.py too, so the legend shows equations like y = x²
+                let program = format!(
+                    "AS_LIBRARY = True\n{FORMULA_PROGRAM}\n{}",
+                    graph::PYTHON_PROGRAM
+                );
                 let args: Vec<String> = [
-                    graph::PYTHON_PROGRAM,
+                    program.as_str(),
                     header,
                     equation.mode(),
                     &equation.lhs,
@@ -646,6 +682,11 @@ impl Job {
                 if is_new {
                     home = first_view(home, &graphs);
                 }
+                let formulas = if is_new {
+                    formulas_of(&equation.text)
+                } else {
+                    None
+                };
                 MathResult::Graph(GraphResult {
                     equation,
                     graphs,
@@ -653,6 +694,7 @@ impl Job {
                     home,
                     error,
                     is_new,
+                    formulas,
                 })
             }
         }
@@ -767,6 +809,7 @@ mod tests {
             home: [-10.0, 10.0, -10.0, 10.0],
             error: None,
             is_new: true,
+            formulas: None,
         };
         for _ in 0..1500 {
             let input = RawInput {
