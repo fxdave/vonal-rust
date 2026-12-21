@@ -2,7 +2,7 @@
 # End-to-end test of the pass plugin's Type and Copy on a live Hyprland session.
 #
 #   nix-shell --run 'cargo build --release'
-#   nix-shell --run tests/e2e/pass_plugin.sh [path/to/vonal]
+#   nix-shell --run src/vonal_daemon/plugins/pass/e2e_test.sh [path/to/vonal]
 #
 # It runs its own daemon with a throwaway HOME, socket, GPG key and password
 # store, so a running vonal and the real password store aren't touched. Copy
@@ -14,7 +14,7 @@
 # has to be a graphical pinentry, which this script answers with real key presses.
 set -u
 
-repo=$(cd "$(dirname "$0")/../.." && pwd)
+repo=$(cd "$(dirname "$0")/../../../.." && pwd)
 VONAL=${1:-$repo/target/release/vonal}
 VONALC=${VONALC:-$repo/target/release/vonalc}
 PASSPHRASE=throwaway-passphrase
