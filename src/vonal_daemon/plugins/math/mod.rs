@@ -221,7 +221,6 @@ impl Math {
                     });
                     ui.passive_row(|ui| view = Some(self.show_plot(ui, result)));
                     ui.row(|ui| {
-                        row_title(ui, "");
                         copy_image = ui.accent_action("Copy image…").activated;
                         // only when there is something to reset
                         if self.can_reset {
