@@ -13,7 +13,7 @@ use std::{
 use super::{Plugin, PluginContext};
 use crate::{
     config::{ConfigBuilder, ConfigError},
-    theme::list::{List, ListState, RowUi},
+    theme::list::{List, ListState, ListUi, RowUi},
     utils::{clipboard::copy_to_clipboard, screenshot::ImageTarget},
 };
 
@@ -61,6 +61,9 @@ struct Formulas {
     unicode: String,
     /// Unicode that vonal's fonts can show, x^i instead of xⁱ
     plain: String,
+    /// All of it is math: nothing had to be left as code
+    #[serde(default)]
+    exact: bool,
 }
 
 impl Formulas {
@@ -111,7 +114,8 @@ struct CommandResult {
 
 #[derive(Clone)]
 enum MathResult {
-    Text(CommandResult),
+    /// The value of an expression, and the expression as a formula
+    Text(CommandResult, Option<Formulas>),
     Graph(GraphResult),
 }
 
@@ -168,53 +172,14 @@ impl Math {
             return self.show_image_mode(ui, result);
         }
         let top = ui.cursor().top();
-        let python = result.equation.text.clone();
-        let (latex, unicode, shown) = match &self.formulas {
-            Some(formulas) => (
-                formulas.latex.clone(),
-                formulas.unicode.clone(),
-                formulas.readable().to_string(),
-            ),
-            None => ("…".to_string(), "…".to_string(), python.clone()),
-        };
-        // LaTeX and Python are code, so they're shown in monospace
-        let formulas = [
-            ("Unicode", unicode, false),
-            ("LaTeX", latex, true),
-            ("Python", python, true),
-        ];
-        let mut copy_formula: Option<(&str, String)> = None;
+        let mut copy_formula = None;
         let (mut copy_image, mut reset_view) = (false, false);
         let mut view = None;
         ui.add(
             List::new()
                 .with_initally_selected_row(-1)
                 .with_builder(|ui| {
-                    ui.passive_row(|ui| section_title(ui, "Formula"));
-                    ui.passive_row(|ui| {
-                        ui.label(
-                            RichText::new(shorten_line(&shown))
-                                .size(22.0)
-                                .color(Color32::from_gray(235)),
-                        );
-                        ui.add_space(4.0);
-                    });
-                    for (name, text, monospace) in &formulas {
-                        ui.row(|ui| {
-                            row_title(ui, name);
-                            if ui.secondary_action("Copy").activated {
-                                copy_formula = Some((name, text.clone()));
-                            }
-                            // what is copied
-                            let mut text = RichText::new(shorten_line(text)).color(Color32::from_gray(200));
-                            if *monospace {
-                                // the monospace font looks bigger at the same size
-                                let body = egui::TextStyle::Body.resolve(ui.ui.style()).size;
-                                text = text.monospace().size(body * 0.82);
-                            }
-                            ui.ui.label(text);
-                        });
-                    }
+                    copy_formula = formula_section(ui, self.formulas.as_ref(), &result.equation.text);
                     ui.passive_row(|ui| {
                         ui.add_space(SECTION_GAP);
                         section_title(ui, "Graph");
@@ -319,6 +284,61 @@ impl Math {
         }
         self.can_reset = self.view_moved(&view.bounds);
         view
+    }
+
+    /// The analysis of an expression: its formula, then its value
+    fn show_value(&mut self, ui: &mut Ui, result: &CommandResult) {
+        let expression = self
+            .previous_query
+            .as_deref()
+            .unwrap_or_default()
+            .trim_start_matches(&self.config_prefix)
+            .trim()
+            .to_string();
+        // a formula only when it says more than the value: not for code,
+        // nor for a number
+        let formulas = self.formulas.as_ref().filter(|formulas| {
+            formulas.exact && formulas.readable().trim() != result.stdout.trim()
+        });
+        let mut copy_formula = None;
+        let mut copy_value = false;
+        ui.add(
+            List::new()
+                .with_initally_selected_row(-1)
+                .with_builder(|ui| {
+                    if formulas.is_some() {
+                        copy_formula = formula_section(ui, formulas, &expression);
+                        ui.passive_row(|ui| {
+                            ui.add_space(SECTION_GAP);
+                            section_title(ui, "Result");
+                        });
+                    }
+                    let analysis = formulas.is_some();
+                    ui.passive_row(|ui| {
+                        if !result.stdout.is_empty() {
+                            let mut value = RichText::new(shorten(&result.stdout)).color(Color32::WHITE);
+                            // as big as the formula in an analysis
+                            if analysis {
+                                value = value.size(22.0);
+                            }
+                            ui.label(value);
+                        }
+                        if !result.stderr.is_empty() {
+                            ui.colored_label(Color32::from_white_alpha(64), shorten(&result.stderr));
+                        }
+                    });
+                    ui.row(|ui| copy_value = ui.secondary_action("Copy").activated);
+                }),
+        );
+        if let Some((name, text)) = copy_formula {
+            copy_to_clipboard(&text);
+            self.notice = Some((format!("{name} copied"), Instant::now()));
+        }
+        if copy_value {
+            copy_to_clipboard(&result.stdout);
+            self.notice = Some(("Result copied".to_string(), Instant::now()));
+        }
+        self.show_notice(ui);
     }
 
     /// Whether the view was moved or zoomed since the plot was reset
@@ -431,6 +451,9 @@ impl Plugin for Math {
                 self.reset_plot = true;
                 self.formulas = formulas.clone();
             }
+            if let MathResult::Text(_, formulas) = result {
+                self.formulas = formulas.clone();
+            }
             self.result = Some(result.clone());
             self.promise = None;
         }
@@ -441,26 +464,7 @@ impl Plugin for Math {
                     self.start(ui.ctx().clone(), job);
                 }
             }
-            Some(MathResult::Text(result)) => {
-                if !result.stdout.is_empty() {
-                    ui.colored_label(Color32::from_white_alpha(255), shorten(&result.stdout));
-                }
-                if !result.stderr.is_empty() {
-                    ui.colored_label(Color32::from_white_alpha(64), shorten(&result.stderr));
-                }
-                let stdout_to_copy = result.stdout;
-                ui.add(
-                    List::new()
-                        .with_initally_selected_row(-1)
-                        .with_builder(|ui| {
-                            ui.row(|ui| {
-                                if ui.secondary_action("Copy").activated {
-                                    copy_to_clipboard(&stdout_to_copy)
-                                }
-                            });
-                        }),
-                );
-            }
+            Some(MathResult::Text(result, _)) => self.show_value(ui, &result),
             None => {}
         }
 
@@ -593,6 +597,56 @@ fn resample(result: &GraphResult, visible: [f64; 4]) -> Option<Job> {
     })
 }
 
+/// "Formula": the expression written out, and a row to copy it in each
+/// format, showing what is copied. Gives the format to copy.
+fn formula_section(
+    ui: &mut ListUi,
+    formulas: Option<&Formulas>,
+    python: &str,
+) -> Option<(&'static str, String)> {
+    let (latex, unicode, shown) = match formulas {
+        Some(formulas) => (
+            formulas.latex.clone(),
+            formulas.unicode.clone(),
+            formulas.readable().to_string(),
+        ),
+        None => ("…".to_string(), "…".to_string(), python.to_string()),
+    };
+    // LaTeX and Python are code, so they're shown in monospace
+    let rows = [
+        ("Unicode", unicode, false),
+        ("LaTeX", latex, true),
+        ("Python", python.to_string(), true),
+    ];
+    let mut copy = None;
+    ui.passive_row(|ui| section_title(ui, "Formula"));
+    ui.passive_row(|ui| {
+        ui.label(
+            RichText::new(shorten_line(&shown))
+                .size(22.0)
+                .color(Color32::from_gray(235)),
+        );
+        ui.add_space(4.0);
+    });
+    for (name, text, monospace) in rows {
+        ui.row(|ui| {
+            row_title(ui, name);
+            if ui.secondary_action("Copy").activated {
+                copy = Some((name, text.clone()));
+            }
+            // what is copied
+            let mut label = RichText::new(shorten_line(&text)).color(Color32::from_gray(200));
+            if monospace {
+                // the monospace font looks bigger at the same size
+                let body = egui::TextStyle::Body.resolve(ui.ui.style()).size;
+                label = label.monospace().size(body * 0.82);
+            }
+            ui.ui.label(label);
+        });
+    }
+    copy
+}
+
 /// Between the formula and the graph, in points
 const SECTION_GAP: f32 = 14.0;
 
@@ -698,7 +752,13 @@ impl Job {
     fn run(self, header: &str, config: &GraphConfig) -> MathResult {
         match self {
             Job::Text(expression) => {
-                MathResult::Text(run_python(&[format!("{header}\nprint({expression})")]))
+                // the formula is written while the value is worked out
+                let formulas = thread::spawn({
+                    let expression = expression.clone();
+                    move || formulas_of(&expression)
+                });
+                let output = run_python(&[format!("{header}\nprint({expression})")]);
+                MathResult::Text(output, formulas.join().ok().flatten())
             }
             Job::Graph {
                 equation,
@@ -752,7 +812,7 @@ impl Job {
                 let samples = match Samples::parse(&output.stdout) {
                     Ok(samples) => samples,
                     // the first time it shows what python said, like a SyntaxError
-                    Err(_) if is_new => return MathResult::Text(output),
+                    Err(_) if is_new => return MathResult::Text(output, None),
                     // after zoom or pan, the graph stays with a short error
                     Err(error) => Samples {
                         error: Some(match output.stderr.lines().last() {

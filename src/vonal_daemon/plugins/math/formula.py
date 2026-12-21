@@ -37,11 +37,21 @@ FUNCTIONS = {
 COMPARE, OR, AND, NOT, ADD, MUL, UNARY, POW, ATOM = range(9)
 
 
+# modules whose names are left out: math.pi is pi
+MODULES = {"math", "cmath", "np", "numpy", "statistics", "random", "fractions", "decimal"}
+
+
+def is_module(node):
+    return isinstance(node, ast.Name) and node.id in MODULES
+
+
 class Writer:
     def __init__(self, latex, plain=False):
         self.latex = latex
         # only superscripts and subscripts of PLAIN_SCRIPT, for vonal's own fonts
         self.plain = plain
+        # some of it couldn't be written as math, and is shown as code
+        self.has_code = False
 
     def __call__(self, node):
         """(text, precedence)"""
@@ -61,6 +71,7 @@ class Writer:
         return f"\\left({text}\\right)" if self.latex else f"({text})"
 
     def verbatim(self, code):
+        self.has_code = True
         return f"\\texttt{{{code}}}" if self.latex else code
 
     # atoms
@@ -88,7 +99,9 @@ class Writer:
         return self.name(node.id), ATOM
 
     def w_Attribute(self, node):
-        # math.pi is pi
+        # math.pi is pi, but "a".upper is code
+        if not is_module(node.value):
+            return self.verbatim(ast.unparse(node)), ATOM
         return self.name(node.attr), ATOM
 
     def name(self, name):
@@ -225,7 +238,7 @@ class Writer:
     # functions
     def w_Call(self, node):
         name = node.func.id if isinstance(node.func, ast.Name) else (
-            node.func.attr if isinstance(node.func, ast.Attribute) else None)
+            node.func.attr if isinstance(node.func, ast.Attribute) and is_module(node.func.value) else None)
         args = node.args
         if name is None or node.keywords:
             return self.verbatim(ast.unparse(node)), ATOM
@@ -287,16 +300,29 @@ class Writer:
     def w_Set(self, node):
         return self.w_List(node, ("{", "}"))
 
-    def w_ListComp(self, node):
+    def w_ListComp(self, node, brackets=("[", "]")):
         joiner = ",\\quad " if self.latex else ",  "
-        parts = [self.text(node.elt)]
+        element = self.text(node.elt)
+        conditions = []
         for generator in node.generators:
-            parts.append(self.loop(generator))
-            parts += [self.text(condition) for condition in generator.ifs]
-        return joiner.join(parts), COMPARE
+            conditions.append(self.loop(generator))
+            conditions += [self.text(condition) for condition in generator.ifs]
+        # equations, each one drawn: y = xⁱ,  i = 1, …, 4
+        if isinstance(node.elt, ast.Compare) or brackets is None:
+            return joiner.join([element] + conditions), COMPARE
+        # values: like a set, [i | i = 0, …, 9,  i mod 3 = 0]
+        left, right = brackets
+        if self.latex:
+            left, right = left.replace("{", "\\{"), right.replace("}", "\\}")
+            return f"\\left{left} {element} \\mid {joiner.join(conditions)} \\right{right}", ATOM
+        return f"{left}{element} | {', '.join(conditions)}{right}", ATOM
 
-    w_GeneratorExp = w_ListComp
-    w_SetComp = w_ListComp
+    def w_SetComp(self, node):
+        return self.w_ListComp(node, ("{", "}"))
+
+    def w_GeneratorExp(self, node):
+        # in a call, like sum(i for i in range(5)): without brackets
+        return self.w_ListComp(node, None)
 
     def loop(self, generator):
         """i = 1, …, 4 for range(1, 5), i ∈ {1, 2} for a list"""
@@ -336,8 +362,15 @@ class Writer:
 
 def convert(form, expression):
     """form is latex, unicode, or plain: unicode which vonal's fonts can show"""
+    return write(form, expression)[0]
+
+
+def write(form, expression):
+    """The text, and whether all of it is math, without code"""
     tree = ast.parse(expression.strip(), mode="eval").body
-    return Writer(form == "latex", form == "plain").text(tree)
+    writer = Writer(form == "latex", form == "plain")
+    text = writer.text(tree)
+    return text, not writer.has_code
 
 
 # graph.py uses this file too, with AS_LIBRARY set
@@ -345,7 +378,10 @@ if __name__ == "__main__" and not globals().get("AS_LIBRARY"):
     form, expression = sys.argv[1:3]
     try:
         if form == "all":
-            print(json.dumps({f: convert(f, expression) for f in ("latex", "unicode", "plain")}))
+            written = {f: write(f, expression) for f in ("latex", "unicode", "plain")}
+            result = {f: text for f, (text, _) in written.items()}
+            result["exact"] = written["latex"][1]
+            print(json.dumps(result))
         else:
             print(convert(form, expression))
     except SyntaxError as e:
