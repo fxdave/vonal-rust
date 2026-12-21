@@ -98,6 +98,7 @@ pub struct GlutinWindowContext {
     gl_config: glutin::config::Config,
     window_builder: WindowBuilder,
     is_visible: Cell<bool>,
+    is_focused: Cell<bool>,
     /// When the current window was first drawn
     presented_at: Cell<Option<Instant>>,
     requested_size: Cell<PhysicalSize<u32>>,
@@ -158,6 +159,7 @@ impl GlutinWindowContext {
             gl_config: config,
             window_builder,
             is_visible: Cell::new(false),
+            is_focused: Cell::new(false),
             presented_at: Cell::new(None),
             requested_size: Cell::new(PhysicalSize::default()),
             is_resized: Cell::new(false),
@@ -268,7 +270,27 @@ impl GlutinWindowContext {
         drop(std::mem::replace(&mut self.gl_surface, gl_surface));
         self.window = window;
         self.presented_at.set(None);
+        self.is_focused.set(false);
         self.requested_size.set(PhysicalSize::default());
+    }
+
+    pub fn set_focused(&self, is_focused: bool) {
+        self.is_focused.set(is_focused);
+    }
+
+    /// Whether the window is on the monitor the user is on.
+    pub fn is_on_focused_monitor(&self) -> bool {
+        if self.is_wayland() {
+            // Wayland doesn't tell which monitor the user is on, but when the window doesn't
+            // have the keyboard focus, the user is working somewhere else
+            return self.is_focused.get();
+        }
+
+        match (self.get_focused_monitor(), self.window.current_monitor()) {
+            (Ok(focused), Some(current)) => focused.position() == current.position(),
+            // the window shows the error when the monitor isn't found
+            _ => true,
+        }
     }
 
     pub fn get_focused_monitor(&self) -> Result<MonitorHandle, MonitorError> {

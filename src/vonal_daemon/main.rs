@@ -149,6 +149,7 @@ fn handle_platform_event(
                 WindowEvent::CloseRequested | WindowEvent::Destroyed => {
                     gl_window.set_visible(false);
                 }
+                WindowEvent::Focused(is_focused) => gl_window.set_focused(is_focused),
                 WindowEvent::Resized(ref physical_size) => {
                     gl_window.resize(*physical_size);
                 }
@@ -174,7 +175,7 @@ fn handle_platform_event(
             gl_window.window().request_redraw();
         }
         Event::UserEvent(UserEvent::CliCommands(commands)) => {
-            parse_cli(commands.0, gl_window, app);
+            parse_cli(commands.0, event_loop, gl_window, app);
         }
         Event::UserEvent(UserEvent::Quit) => control_flow.set_exit(),
         Event::UserEvent(UserEvent::ConfigEvent(event)) => match event {
@@ -208,15 +209,17 @@ fn handle_platform_event(
     }
 }
 
-fn parse_cli(commands: Vec<Command>, gl_window: &GlutinWindowContext, app: &mut app::App) {
+fn parse_cli(
+    commands: Vec<Command>,
+    event_loop: &EventLoopWindowTarget<UserEvent>,
+    gl_window: &mut GlutinWindowContext,
+    app: &mut app::App,
+) {
     for command in &commands {
         match command {
             Command::Show => show_window(gl_window, true),
             Command::Hide => hide_window(gl_window),
-            Command::Toggle => {
-                let show = !gl_window.is_visible();
-                show_window(gl_window, show);
-            }
+            Command::Toggle => toggle_window(event_loop, gl_window),
             Command::SetQuery { query } => {
                 app.query = query.into();
                 app.reset_search_input_cursor = true;
@@ -232,6 +235,26 @@ fn restart() {
     use std::os::unix::process::CommandExt;
     std::process::Command::new("/proc/self/exe").exec();
     std::process::exit(0);
+}
+
+/// Hides the window only when it's where the user is, otherwise it's brought there.
+fn toggle_window(
+    event_loop: &EventLoopWindowTarget<UserEvent>,
+    gl_window: &mut GlutinWindowContext,
+) {
+    if !gl_window.is_visible() {
+        show_window(gl_window, true);
+    } else if gl_window.is_on_focused_monitor() {
+        hide_window(gl_window);
+    } else if gl_window.is_wayland() {
+        // The compositor decides where a window goes and puts a new one where the user is
+        gl_window.set_visible(false);
+        gl_window.recreate_hidden_window(event_loop);
+        show_window(gl_window, true);
+    } else {
+        show_window(gl_window, true);
+        gl_window.window().focus_window();
+    }
 }
 
 fn hide_window(gl_window: &GlutinWindowContext) {
