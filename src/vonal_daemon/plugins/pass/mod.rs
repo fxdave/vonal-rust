@@ -3,6 +3,7 @@ use crate::{
     theme::list::{self, ListState},
 };
 use std::{
+    cmp::Ordering,
     error::Error,
     fmt::Display,
     io::{BufRead, BufReader, Write},
@@ -31,6 +32,7 @@ const DEFAULT_SHOW_OTP_COMMAND: &str = r#"pass otp "$PASSWORD_NAME""#;
 const DEFAULT_GENERATE_PASSWORD_COMMAND: &str = r#"pass generate "$PASSWORD_NAME""#;
 const DEFAULT_MANUAL_ADD_PASSWORD_COMMAND: &str = r#"pass insert -e "$PASSWORD_NAME""#;
 const DEFAULT_DELETE_PASSWORD_COMMAND: &str = r#"pass delete -f "$PASSWORD_NAME""#;
+const ADDED_MESSAGE: &str = "Password is added and copied to the clipboard!";
 /// Gives time for the window to hide and for the focus to return to the previous window
 const TYPE_PASSWORD_DELAY: Duration = Duration::from_millis(200);
 
@@ -89,12 +91,7 @@ impl Pass {
         }
 
         let stdout = String::from_utf8_lossy(&call.stdout);
-        let passwords = stdout
-            .lines()
-            .filter(|name| keyword.is_empty() || name.contains(keyword))
-            .map(ToString::to_string)
-            .collect();
-        Ok(passwords)
+        Ok(filter_and_sort(&stdout, keyword))
     }
 
     fn create_command(&self, command: &str, name: &str) -> Command {
@@ -206,11 +203,15 @@ impl Pass {
             }
             let mut command =
                 self.create_command(&self.config_command_generate_password, password_name);
+            let mut copy = self.create_command(&self.config_command_copy_password, password_name);
             self.run_job(
                 rui.ui.ctx(),
                 query,
-                "Password is added successfully!",
-                Box::new(move || check_output(&command.output()?)),
+                ADDED_MESSAGE,
+                Box::new(move || {
+                    check_output(&command.output()?)?;
+                    copy_first_line(&mut copy).map(drop)
+                }),
             );
         }
         Ok(())
@@ -253,12 +254,16 @@ impl Pass {
             }
             let mut command =
                 self.create_command(&self.config_command_manual_add_password, password_name);
+            let mut copy = self.create_command(&self.config_command_copy_password, password_name);
             let password = password.to_owned();
             self.run_job(
                 rui.ui.ctx(),
                 query,
-                "Password is added successfully!",
-                Box::new(move || run_with_stdin(&mut command, &password)),
+                ADDED_MESSAGE,
+                Box::new(move || {
+                    run_with_stdin(&mut command, &password)?;
+                    copy_first_line(&mut copy).map(drop)
+                }),
             );
         }
         Ok(())
@@ -579,6 +584,59 @@ fn is_old_default_type_command(command: &str) -> bool {
     normalize(command) == normalize(LEGACY_DEFAULT_TYPE_PASSWORD_COMMAND)
 }
 
+/// The names containing `keyword`, ignoring case, in natural order (`email9` before `email10`).
+fn filter_and_sort(names: &str, keyword: &str) -> Vec<String> {
+    let keyword = keyword.to_lowercase();
+    let mut names: Vec<String> = names
+        .lines()
+        .filter(|name| name.to_lowercase().contains(&keyword))
+        .map(ToString::to_string)
+        .collect();
+    names.sort_by(|a, b| natural_cmp(a, b));
+    names
+}
+
+/// Compares numbers by value and the rest case-insensitively, falling back to plain order on ties.
+fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let (mut a_chars, mut b_chars) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (a_chars.peek().copied(), b_chars.peek().copied()) {
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let x = take_number(&mut a_chars);
+                let y = take_number(&mut b_chars);
+                // compare by length first, so numbers of any size work without parsing
+                let ordering = x
+                    .trim_start_matches('0')
+                    .len()
+                    .cmp(&y.trim_start_matches('0').len())
+                    .then_with(|| x.trim_start_matches('0').cmp(y.trim_start_matches('0')));
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+            }
+            (Some(x), Some(y)) => {
+                let ordering = x.to_lowercase().cmp(y.to_lowercase());
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+                a_chars.next();
+                b_chars.next();
+            }
+        }
+    }
+}
+
+fn take_number(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut number = String::new();
+    while let Some(digit) = chars.next_if(char::is_ascii_digit) {
+        number.push(digit);
+    }
+    number
+}
+
 fn check_output(output: &Output) -> Result<(), Box<dyn Error>> {
     if output.status.success() {
         return Ok(());
@@ -699,6 +757,30 @@ mod tests {
         assert_eq!(
             builder.get::<String>("deprecated_command_type_password").as_deref(),
             Some(r#"pass show "$PASSWORD_NAME" | ydotool type --file -"#)
+        );
+    }
+
+    #[test]
+    fn names_are_in_natural_order() {
+        let names = "email11\nemail10\nemail9\nEmail2\nbank\nemail1";
+        assert_eq!(
+            filter_and_sort(names, ""),
+            ["bank", "email1", "Email2", "email9", "email10", "email11"]
+        );
+    }
+
+    #[test]
+    fn search_ignores_case() {
+        let names = "GitHub\nwork/github-token\ngitlab";
+        assert_eq!(filter_and_sort(names, "GITHUB"), ["GitHub", "work/github-token"]);
+    }
+
+    #[test]
+    fn long_numbers_are_compared_without_overflow() {
+        let names = "x99999999999999999999999\nx100000000000000000000000\nx007";
+        assert_eq!(
+            filter_and_sort(names, "x"),
+            ["x007", "x99999999999999999999999", "x100000000000000000000000"]
         );
     }
 }
