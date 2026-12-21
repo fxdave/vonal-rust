@@ -60,7 +60,7 @@ A python proxy
     - `= y == 3**x` draws a graph. Equations with `x` or `y` are plotted: `y == f(x)`, `x == f(y)` and implicit ones like `x**2 + y**2 == 25`. Scroll, drag or ctrl+scroll to move and zoom, double click to reset.
     - `= [y == x**i for i in range(1, 5)]` or `= [y == sin(x), y == cos(x), x**2 + y**2 == 4]` draws several equations in one graph, with a legend. A list, tuple or comprehension of equations works.
     - under a graph (Down, Left/Right and Enter, or click):
-      - **Copy image…** opens a live preview of the PNG with its settings: shape (as the window, 16:9, 4:3, 3:2, 1:1), width (1280 to 3840 pixels), dark or light theme, solid or transparent background, line width, and the title, grid and legend. The graph is kept as it was shown. It uses `wl-copy` on Wayland or `xclip` on X11.
+      - **Copy image…** opens a live preview of the PNG with its settings: shape (as the window, 16:9, 4:3, 3:2, 1:1), width (1280 to 3840 pixels), dark or light theme, solid or transparent background, line width, and the title, grid and legend. Drag or scroll the preview to move it, ctrl+scroll to zoom, double click to go back. Images have the same scale on both axes, whatever their shape. It uses `wl-copy` on Wayland or `xclip` on X11.
       - **Reset view**, once the graph was moved or zoomed
       - The formula as Python (as typed), LaTeX (`y = 3^{x}`) and Unicode (`y = 3ˣ`), each shown with a **Copy** button
 

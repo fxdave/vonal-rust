@@ -152,8 +152,7 @@ impl Math {
 
     fn show_graph(&mut self, ui: &mut Ui, result: &GraphResult) -> Option<Job> {
         if self.image_mode.is_some() {
-            self.show_image_mode(ui);
-            return None;
+            return self.show_image_mode(ui, result);
         }
         let top = ui.cursor().top();
         let [x0, x1, y0, y1] = result.home;
@@ -215,26 +214,7 @@ impl Math {
         if self.promise.is_some() || dragging {
             return None;
         }
-        let visible = bounds_to_region(response.transform.bounds());
-        let [rx0, rx1, ry0, ry1] = result.region;
-        let differs = |a: f64, b: f64, size: f64| (a - b).abs() > size.abs() * 0.02;
-        let x_moved = differs(visible[0], rx0, rx1 - rx0) || differs(visible[1], rx1, rx1 - rx0);
-        let y_moved = differs(visible[2], ry0, ry1 - ry0) || differs(visible[3], ry1, ry1 - ry0);
-        // y == f(x) is sampled along x, x == f(y) along y, implicit ones on both
-        let moved = kinds.iter().any(|kind| match kind {
-            EquationKind::YOfX => x_moved,
-            EquationKind::XOfY => y_moved,
-            EquationKind::Implicit | EquationKind::Multi => x_moved || y_moved,
-        });
-        if !moved || visible.iter().any(|v| !v.is_finite()) {
-            return None;
-        }
-        Some(Job::Graph {
-            equation: result.equation.clone(),
-            region: visible,
-            home: result.home,
-            is_new: false,
-        })
+        resample(result, bounds_to_region(response.transform.bounds()))
     }
 
     /// Under a graph: first what acts on the graph, then the formula in each format
@@ -301,6 +281,7 @@ impl Math {
                 });
             self.image_mode = Some(ImageMode::new(
                 result.graphs.clone(),
+                result.region,
                 view,
                 title,
                 self.image_settings,
@@ -330,10 +311,14 @@ impl Math {
     }
 
     /// "Copy image": the preview and its settings, instead of the graph
-    fn show_image_mode(&mut self, ui: &mut Ui) {
+    fn show_image_mode(&mut self, ui: &mut Ui, result: &GraphResult) -> Option<Job> {
         let Some(mode) = &mut self.image_mode else {
-            return;
+            return None;
         };
+        // graphs sampled again for the image's view
+        if result.error.is_none() {
+            mode.set_graphs(&result.graphs, result.region);
+        }
         let top = ui.cursor().top();
         match mode.show(ui, self.config_graph.height) {
             Some(ImageAction::Copy) => {
@@ -359,6 +344,12 @@ impl Math {
         if used < self.graph_height {
             ui.add_space(self.graph_height - used);
         }
+        // sample again when the image's view moved away from the sampled area
+        let mode = self.image_mode.as_ref()?;
+        if self.promise.is_some() || mode.is_dragged {
+            return None;
+        }
+        resample(result, mode.visible_region())
     }
 
     /// Like "LaTeX copied", for a moment
@@ -554,13 +545,28 @@ fn add_lines(plot_ui: &mut PlotUi, graphs: &[Graph], colors: &[Color32], width: 
         }
     }
 }
-/// The same height and center, with the width for `aspect` (width / height)
-fn fit_height(bounds: PlotBounds, aspect: f32) -> PlotBounds {
-    let [x0, y0] = bounds.min();
-    let [x1, y1] = bounds.max();
-    let center = (x0 + x1) / 2.0;
-    let half_width = (y1 - y0) / 2.0 * aspect as f64;
-    PlotBounds::from_min_max([center - half_width, y0], [center + half_width, y1])
+/// A job sampling the graph again, when `visible` moved away from the sampled area
+fn resample(result: &GraphResult, visible: [f64; 4]) -> Option<Job> {
+    let kinds = result.kinds();
+    let [rx0, rx1, ry0, ry1] = result.region;
+    let differs = |a: f64, b: f64, size: f64| (a - b).abs() > size.abs() * 0.02;
+    let x_moved = differs(visible[0], rx0, rx1 - rx0) || differs(visible[1], rx1, rx1 - rx0);
+    let y_moved = differs(visible[2], ry0, ry1 - ry0) || differs(visible[3], ry1, ry1 - ry0);
+    // y == f(x) is sampled along x, x == f(y) along y, implicit ones on both
+    let moved = kinds.iter().any(|kind| match kind {
+        EquationKind::YOfX => x_moved,
+        EquationKind::XOfY => y_moved,
+        EquationKind::Implicit | EquationKind::Multi => x_moved || y_moved,
+    });
+    if !moved || visible.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    Some(Job::Graph {
+        equation: result.equation.clone(),
+        region: visible,
+        home: result.home,
+        is_new: false,
+    })
 }
 
 /// The title of a row of buttons, as wide in every row, so the buttons line up
@@ -796,17 +802,6 @@ mod tests {
     }
 
     #[test]
-    fn fit_height_keeps_height_and_center() {
-        let wide = PlotBounds::from_min_max([-60.0, -10.0], [60.0, 10.0]);
-        let fitted = fit_height(wide, 4.0 / 3.0);
-        assert_eq!(fitted.min()[1], -10.0);
-        assert_eq!(fitted.max()[1], 10.0);
-        // the aspect is an f32
-        assert!((fitted.max()[0] - 40.0 / 3.0).abs() < 1e-5);
-        assert!((fitted.min()[0] + fitted.max()[0]).abs() < 1e-9);
-    }
-
-    #[test]
     fn first_view_shows_the_values() {
         let region = [-10.0, 10.0, -10.0, 10.0];
         let y_of_x = graph(EquationKind::YOfX, Some([0.0, 100.0]));
@@ -932,5 +927,74 @@ mod tests {
         frame(&mut math, vec![pointer()]);
         frame(&mut math, vec![pointer()]);
         assert!(!math.can_reset);
+    }
+
+    #[test]
+    fn dragging_the_preview_moves_the_image_and_samples_again() {
+        let ctx = egui::Context::default();
+        let mut math = Math::new();
+        math.config_graph.height = 300.0;
+        let result = GraphResult {
+            equation: Equation::parse("y == sin(x)").unwrap(),
+            graphs: vec![Graph {
+                lines: vec![vec![[-10.0, -1.0], [10.0, 1.0]]],
+                ..Default::default()
+            }],
+            region: [-10.0, 10.0, -2.0, 2.0],
+            home: [-10.0, 10.0, -2.0, 2.0],
+            error: None,
+            is_new: false,
+            formulas: None,
+        };
+        let view = GraphView {
+            rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 300.0)),
+            bounds: PlotBounds::from_min_max([-10.0, -2.0], [10.0, 2.0]),
+            keep_aspect: false,
+        };
+        math.image_mode = Some(ImageMode::new(
+            result.graphs.clone(),
+            result.region,
+            view,
+            String::new(),
+            ImageSettings::default(),
+        ));
+        let mut frame = |math: &mut Math, events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let mut job = None;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    job = math.show_graph(ui, &result);
+                });
+            });
+            job
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let start = pos2(200.0, 150.0);
+        assert!(frame(&mut math, vec![Event::PointerMoved(start)]).is_none());
+        let before = math.image_mode.as_ref().unwrap().camera();
+        frame(&mut math, vec![button(start, true)]);
+        // to the left: the view goes right
+        for x in [190.0, 150.0, 100.0, 50.0] {
+            frame(&mut math, vec![Event::PointerMoved(pos2(x, 150.0))]);
+        }
+        let after = math.image_mode.as_ref().unwrap().camera();
+        assert!(after.center[0] > before.center[0] + 1.0);
+        assert_eq!(after.units_per_point, before.units_per_point);
+        // let go: sampled again for the moved image
+        let job = frame(&mut math, vec![button(pos2(50.0, 150.0), false)])
+            .or_else(|| frame(&mut math, vec![]));
+        match job {
+            Some(Job::Graph { region, .. }) => assert!(region[1] > 11.0),
+            _ => panic!("no new samples for the moved image"),
+        }
     }
 }

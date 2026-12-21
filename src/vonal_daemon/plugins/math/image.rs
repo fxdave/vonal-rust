@@ -2,14 +2,15 @@
 //!
 //! The preview is made the same way as the copied image (see
 //! utils/screenshot.rs), only smaller, so it shows exactly what is copied.
+//! Dragging, scrolling and zooming it moves the image's own view, the camera.
 
 use egui::{
-    plot::{Corner, Legend, Plot},
-    pos2, vec2, Color32, Rect, RichText, Sense, TextureHandle, TextureOptions, Ui, Visuals,
+    plot::{Corner, Legend, Plot, PlotBounds},
+    pos2, vec2, Color32, Rect, RichText, Sense, TextureHandle, TextureOptions, Ui, Vec2, Visuals,
 };
 use std::sync::Arc;
 
-use super::{add_lines, fit_height, row_title, Graph, GraphView};
+use super::{add_lines, row_title, Graph, GraphView, VIEW_LIMIT};
 use crate::{
     theme::list::List,
     utils::screenshot::{self, ImageRequest, ImageTarget},
@@ -18,6 +19,79 @@ use crate::{
 /// Images are laid out this wide in points, whatever their size in pixels,
 /// so text and lines look the same in every size
 const LAYOUT_WIDTH: f32 = 960.0;
+
+/// The space around the graph in an image, see utils/screenshot.rs
+const IMAGE_MARGIN: f32 = 12.0;
+
+/// What an image shows: the middle, and how much one point is on each axis.
+/// The plot's own size gives the rest, so a shape never stretches the graph.
+/// Images start with the same scale on both axes, 1:1.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Camera {
+    pub center: [f64; 2],
+    pub units_per_point: [f64; 2],
+}
+
+impl Camera {
+    /// The bounds of a plot of `size` points
+    pub fn bounds(&self, size: Vec2) -> PlotBounds {
+        let [cx, cy] = self.center;
+        let [ux, uy] = self.units_per_point;
+        let [hw, hh] = [size.x as f64 / 2.0 * ux, size.y as f64 / 2.0 * uy];
+        PlotBounds::from_min_max([cx - hw, cy - hh], [cx + hw, cy + hh])
+    }
+
+    /// The 1:1 camera which shows all of the window's view in a plot of
+    /// `size` points
+    pub fn containing(view: &GraphView, size: Vec2) -> Self {
+        let bounds = view.bounds;
+        let size = size.max(vec2(1.0, 1.0));
+        // the bigger of the two, so both fit
+        let unit = (bounds.width() / size.x as f64).max(bounds.height() / size.y as f64);
+        let [x0, y0] = bounds.min();
+        let [x1, y1] = bounds.max();
+        Self {
+            center: [(x0 + x1) / 2.0, (y0 + y1) / 2.0],
+            units_per_point: [unit, unit],
+        }
+        .clamped()
+    }
+
+    /// Moved by `delta` points, like dragging a map
+    fn dragged(self, delta: Vec2) -> Self {
+        let [ux, uy] = self.units_per_point;
+        let [cx, cy] = self.center;
+        Self {
+            center: [cx - delta.x as f64 * ux, cy + delta.y as f64 * uy],
+            ..self
+        }
+        .clamped()
+    }
+
+    /// Zoomed in by `factor`, keeping the point `offset` points from the middle
+    /// where it is
+    fn zoomed(self, factor: f32, offset: Vec2) -> Self {
+        let factor = factor as f64;
+        let [ux, uy] = self.units_per_point;
+        let [cx, cy] = self.center;
+        let [ox, oy] = [offset.x as f64 * ux, -offset.y as f64 * uy];
+        Self {
+            center: [cx + ox - ox / factor, cy + oy - oy / factor],
+            units_per_point: [ux / factor, uy / factor],
+        }
+        .clamped()
+    }
+
+    /// Within what egui can draw, see VIEW_LIMIT
+    fn clamped(self) -> Self {
+        let unit = |u: f64| if u.is_finite() { u.clamp(1e-12, VIEW_LIMIT / 1e4) } else { 1.0 };
+        let center = |c: f64| if c.is_finite() { c.clamp(-VIEW_LIMIT / 2.0, VIEW_LIMIT / 2.0) } else { 0.0 };
+        Self {
+            center: self.center.map(center),
+            units_per_point: self.units_per_point.map(unit),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Shape {
@@ -101,16 +175,24 @@ pub enum ImageAction {
 pub struct ImageMode {
     pub settings: ImageSettings,
     graphs: Arc<Vec<Graph>>,
+    /// The area the graphs were sampled in
+    region: [f64; 4],
+    /// The window's graph when the mode started
     view: GraphView,
+    /// None until the preview is moved: then it follows the window's view
+    camera: Option<Camera>,
     title: String,
     preview: Option<TextureHandle>,
     /// what the last preview was asked for, to ask again when it changes
-    requested: Option<(ImageSettings, [u32; 2])>,
+    requested: Option<(ImageSettings, [u32; 2], Camera, [f64; 4])>,
+    /// The preview is dragged, it isn't sampled again meanwhile
+    pub is_dragged: bool,
 }
 
 impl ImageMode {
     pub fn new(
         graphs: Vec<Graph>,
+        region: [f64; 4],
         view: GraphView,
         title: String,
         settings: ImageSettings,
@@ -118,11 +200,43 @@ impl ImageMode {
         Self {
             settings,
             graphs: Arc::new(graphs),
+            region,
             view,
+            camera: None,
             title,
             preview: None,
             requested: None,
+            is_dragged: false,
         }
+    }
+
+    /// Takes graphs sampled again for the camera
+    pub fn set_graphs(&mut self, graphs: &[Graph], region: [f64; 4]) {
+        if self.region != region {
+            self.graphs = Arc::new(graphs.to_vec());
+            self.region = region;
+        }
+    }
+
+    /// About the size of the plot in an image, in points. The title takes a
+    /// little of it, which doesn't matter for sampling.
+    fn plot_size(&self) -> Vec2 {
+        let [width, height] = self.size();
+        let scale = LAYOUT_WIDTH / width as f32;
+        vec2(width as f32, height as f32) * scale - Vec2::splat(2.0 * IMAGE_MARGIN)
+    }
+
+    pub fn camera(&self) -> Camera {
+        self.camera
+            .unwrap_or_else(|| Camera::containing(&self.view, self.plot_size()))
+    }
+
+    /// The area the image shows, as `[x_min, x_max, y_min, y_max]`
+    pub fn visible_region(&self) -> [f64; 4] {
+        let bounds = self.camera().bounds(self.plot_size());
+        let [x0, y0] = bounds.min();
+        let [x1, y1] = bounds.max();
+        [x0, x1, y0, y1]
     }
 
     fn window_aspect(&self) -> f32 {
@@ -154,7 +268,7 @@ impl ImageMode {
                 visuals,
                 background,
                 target,
-                draw: draw(self.graphs.clone(), self.view, settings, self.title.clone()),
+                draw: draw(self.graphs.clone(), self.camera(), settings, self.title.clone()),
             },
         );
     }
@@ -186,25 +300,59 @@ impl ImageMode {
             (size.x * pixels_per_point).round().max(1.0) as u32,
             (size.y * pixels_per_point).round().max(1.0) as u32,
         ];
-        if self.requested != Some((self.settings, preview_px)) {
+        let key = (self.settings, preview_px, self.camera(), self.region);
+        if self.requested != Some(key) {
             self.request(ui, ImageTarget::Preview, preview_px);
-            self.requested = Some((self.settings, preview_px));
+            self.requested = Some(key);
         }
 
         let mut action = None;
         ui.horizontal_top(|ui| {
-            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-            if self.settings.transparent {
-                checkerboard(ui, rect);
-            }
-            if let Some(texture) = &self.preview {
-                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
-            }
+            ui.vertical(|ui| {
+                let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+                if self.settings.transparent {
+                    checkerboard(ui, rect);
+                }
+                if let Some(texture) = &self.preview {
+                    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                    ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+                }
+                self.handle_input(ui, rect, &response);
+                ui.colored_label(
+                    Color32::from_gray(120),
+                    "Drag or scroll to move, ctrl+scroll to zoom, double click to reset",
+                );
+            });
             ui.add_space(16.0);
             ui.vertical(|ui| action = self.show_settings(ui));
         });
         action
+    }
+
+    /// Moves the camera like the window's graph: drag and scroll move,
+    /// ctrl+scroll zooms, double click goes back
+    fn handle_input(&mut self, ui: &Ui, rect: Rect, response: &egui::Response) {
+        // points of the image for each point of the preview
+        let scale = LAYOUT_WIDTH / rect.width();
+        let mut camera = self.camera();
+        self.is_dragged = response.dragged();
+        if response.dragged() {
+            camera = camera.dragged(response.drag_delta() * scale);
+        }
+        if response.hovered() {
+            let (scroll, zoom, pointer) = ui.input(|i| (i.scroll_delta, i.zoom_delta(), i.pointer.hover_pos()));
+            if zoom != 1.0 {
+                let offset = pointer.map_or(Vec2::ZERO, |p| (p - rect.center()) * scale);
+                camera = camera.zoomed(zoom, offset);
+            } else if scroll != Vec2::ZERO {
+                camera = camera.dragged(scroll * scale);
+            }
+        }
+        if response.double_clicked() {
+            self.camera = None;
+        } else if camera != self.camera() {
+            self.camera = Some(camera);
+        }
     }
 
     fn show_settings(&mut self, ui: &mut Ui) -> Option<ImageAction> {
@@ -311,10 +459,10 @@ fn checkerboard(ui: &Ui, rect: Rect) {
     }
 }
 
-/// Draws the graph for an image, with the view it had in the window
+/// Draws the graph for an image, with what the camera shows
 fn draw(
     graphs: Arc<Vec<Graph>>,
-    view: GraphView,
+    camera: Camera,
     settings: ImageSettings,
     title: String,
 ) -> Arc<dyn Fn(&mut Ui) + Send + Sync> {
@@ -336,20 +484,12 @@ fn draw(
             .show_y(false)
             .show_axes([settings.grid; 2])
             .show_background(!settings.transparent);
-        if view.keep_aspect {
-            plot = plot.data_aspect(1.0);
-        }
         let named = settings.legend && graphs.len() > 1;
         if named {
             plot = plot.legend(Legend::default().position(Corner::LeftTop));
         }
-        let bounds = if view.keep_aspect {
-            // the window is wide, so its view is too: the image keeps its height
-            // and gets as wide as its own shape
-            fit_height(view.bounds, ui.available_width() / ui.available_height())
-        } else {
-            view.bounds
-        };
+        // the plot takes all the space, so this is its size
+        let bounds = camera.bounds(ui.available_size());
         let colors: &[Color32] = if settings.light {
             &LIGHT_COLORS
         } else {
@@ -375,5 +515,50 @@ mod tests {
         assert_eq!(settings.size(5.0), [1280, 1280]);
         settings.shape = Shape::Window;
         assert_eq!(settings.size(4.0), [1280, 320]);
+    }
+
+    fn wide_window() -> GraphView {
+        GraphView {
+            rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 200.0)),
+            bounds: PlotBounds::from_min_max([-10.0, -1.0], [10.0, 1.0]),
+            keep_aspect: false,
+        }
+    }
+
+    #[test]
+    fn the_camera_contains_the_window_at_1_to_1() {
+        let size = vec2(400.0, 300.0);
+        // wide: all of x fits, y gets more room
+        let bounds = Camera::containing(&wide_window(), size).bounds(size);
+        assert!((bounds.min()[0] + 10.0).abs() < 1e-9 && (bounds.max()[0] - 10.0).abs() < 1e-9);
+        assert!(bounds.height() > 2.0);
+        // the same units per point on each axis
+        assert!((bounds.width() / 400.0 - bounds.height() / 300.0).abs() < 1e-12);
+        // tall: all of y fits
+        let tall = GraphView {
+            bounds: PlotBounds::from_min_max([-1.0, -50.0], [1.0, 50.0]),
+            ..wide_window()
+        };
+        let bounds = Camera::containing(&tall, size).bounds(size);
+        assert!((bounds.height() - 100.0).abs() < 1e-9 && bounds.width() > 100.0);
+    }
+
+    #[test]
+    fn zooming_keeps_the_point_under_the_pointer() {
+        let camera = Camera { center: [0.0, 0.0], units_per_point: [0.1, 0.1] };
+        let offset = vec2(100.0, -50.0);
+        let point = |c: Camera| [c.center[0] + 100.0 * c.units_per_point[0], c.center[1] + 50.0 * c.units_per_point[1]];
+        let zoomed = camera.zoomed(2.0, offset);
+        assert_eq!(zoomed.units_per_point, [0.05, 0.05]);
+        let [a, b] = [point(camera), point(zoomed)];
+        assert!((a[0] - b[0]).abs() < 1e-12 && (a[1] - b[1]).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_camera_stays_drawable() {
+        let camera = Camera { center: [0.0, 0.0], units_per_point: [1.0, 1.0] };
+        let far = (0..200).fold(camera, |c, _| c.zoomed(0.1, Vec2::ZERO).dragged(vec2(1e6, 1e6)));
+        let bounds = far.bounds(vec2(960.0, 540.0));
+        assert!(bounds.is_valid() && bounds.width() < VIEW_LIMIT && bounds.max()[1].abs() < VIEW_LIMIT);
     }
 }
