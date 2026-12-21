@@ -81,6 +81,9 @@ pub fn create_display<TUserEvent>(
     (gl_window, gl)
 }
 
+/// The repaint interval on Wayland when no monitor tells its refresh rate (60 Hz)
+const FALLBACK_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+
 /// How long the compositor has to tell the monitor of a shown window
 const WAYLAND_MONITOR_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -149,7 +152,11 @@ impl GlutinWindowContext {
             .unwrap();
 
         let gl_context = gl_context_candidate.make_current(&gl_surface).unwrap();
-        set_swap_interval(&gl_context, &gl_surface);
+        set_swap_interval(
+            &gl_context,
+            &gl_surface,
+            matches!(winit_window.raw_display_handle(), RawDisplayHandle::Wayland(_)),
+        );
 
         GlutinWindowContext {
             window: winit_window,
@@ -219,6 +226,33 @@ impl GlutinWindowContext {
 
     /// On Wayland drawing a hidden window would show it, on X11 it's drawn while hidden too,
     /// so it has the right size and content when it's shown.
+    /// How long to wait between continuous repaints, or `None` when vsync paces them (X11).
+    pub fn frame_interval(&self) -> Option<Duration> {
+        if !self.is_wayland() {
+            return None;
+        }
+
+        // Before the compositor tells the monitor, the fastest one is used, so it's never too slow
+        let refresh_rate = self
+            .window
+            .current_monitor()
+            .and_then(|monitor| monitor.refresh_rate_millihertz())
+            .or_else(|| {
+                self.window
+                    .available_monitors()
+                    .filter_map(|monitor| monitor.refresh_rate_millihertz())
+                    .max()
+            });
+
+        Some(match refresh_rate {
+            Some(millihertz) if millihertz > 0 => {
+                Duration::from_secs_f64(1000.0 / f64::from(millihertz))
+            }
+            // the compositor doesn't tell any refresh rate
+            _ => FALLBACK_FRAME_INTERVAL,
+        })
+    }
+
     pub fn can_draw(&self) -> bool {
         self.is_visible() || !self.is_wayland()
     }
@@ -264,7 +298,7 @@ impl GlutinWindowContext {
                 .unwrap()
         };
         self.gl_context.make_current(&gl_surface).unwrap();
-        set_swap_interval(&self.gl_context, &gl_surface);
+        set_swap_interval(&self.gl_context, &gl_surface, true);
 
         // the old surface has to be dropped before its window
         drop(std::mem::replace(&mut self.gl_surface, gl_surface));
@@ -376,17 +410,20 @@ impl GlutinWindowContext {
 fn set_swap_interval(
     gl_context: &glutin::context::PossiblyCurrentContext,
     gl_surface: &glutin::surface::Surface<glutin::surface::WindowSurface>,
+    is_wayland: bool,
 ) {
-    // Deliberately not `Wait(1)`. With vsync, `swap_buffers` blocks until the
-    // compositor sends a frame callback, and a surface the compositor is not
-    // showing -- because it sits on another workspace, for instance -- never
-    // gets one. Rendering, window recreation and `vonalc` command dispatch all
-    // share this single thread, so that block froze the entire daemon: every
-    // later `vonalc` command was accepted and then never acted on. The frame
-    // rate is bounded in `redraw` instead.
-    if let Err(error) =
-        gl_surface.set_swap_interval(gl_context, glutin::surface::SwapInterval::DontWait)
-    {
+    // On Wayland, vsync makes `swap_buffers` wait for the compositor's frame callback, and a
+    // surface the compositor isn't showing -- because it's on another workspace, for
+    // instance -- never gets one. Rendering, window recreation and `vonalc` commands all share
+    // this thread, so the whole daemon froze. Without vsync nothing tears on Wayland, because
+    // the compositor only shows whole frames, and `frame_interval` paces the repaints instead.
+    // X11 keeps vsync, there a swap doesn't wait for the window to be shown.
+    let interval = if is_wayland {
+        glutin::surface::SwapInterval::DontWait
+    } else {
+        glutin::surface::SwapInterval::Wait(std::num::NonZeroU32::MIN)
+    };
+    if let Err(error) = gl_surface.set_swap_interval(gl_context, interval) {
         eprintln!("Failed to set the swap interval: {error}");
     }
 }
