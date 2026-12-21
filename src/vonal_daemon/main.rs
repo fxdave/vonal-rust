@@ -371,6 +371,15 @@ fn redraw(
             Err(error) => eprintln!("Couldn't copy the image: {error}"),
         }
     }
+    // or something drawn again in its own size
+    if let Some(request) = utils::screenshot::take_image(&egui_glow.egui_ctx) {
+        match utils::screenshot::render_png(&gl, egui_glow.egui_ctx.style(), &request) {
+            Ok(png) => {
+                std::thread::spawn(move || utils::clipboard::copy_image_to_clipboard(&png));
+            }
+            Err(error) => eprintln!("Couldn't make the image: {error}"),
+        }
+    }
     if let Err(error) = gl_window.swap_buffers() {
         eprintln!("Failed to present a frame: {error}");
     }
