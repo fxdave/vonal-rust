@@ -64,9 +64,9 @@ A configurable password manager plugin. It works with every password managers, h
   - suggested binding: `super+p` `vonalc set_query "pass " show`
   - trigger: `pass`
   - example commands:
-    - `pass fa` list every account name containing "fa"
-    - `pass add email` generates a password named "email"
-    - `pass add email 123456` adds new password named "email" with password "123456"
+    - `pass fa` list every account name containing "fa", ignoring case
+    - `pass add email` generates a password named "email" and copies it
+    - `pass add email 123456` adds new password named "email" with password "123456" and copies it
     - `pass delete em` search for every password name containing `em` with offering a delete option for each 
     - `pass otp gi` search for every password name containing `gi` with offering to type or copy its OTP code (requires [pass-otp](https://github.com/tadfisher/pass-otp))
   - typing uses `xdotool` on X11 and `wtype` on Wayland, copying uses what `pass` uses (`wl-copy` on Wayland)
