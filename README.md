@@ -57,6 +57,20 @@ A python proxy
   - example commands:
     - `= sin(radians(90))` prints `1.0`
     - `= [i for i in range(1000) if i %99 == 0]` shows the numbers between 0 and 999 that are dividable by 99
+    - `= y == 3**x` draws a graph. Equations with `x` or `y` are plotted: `y == f(x)`, `x == f(y)` and implicit ones like `x**2 + y**2 == 25`. Scroll, drag or ctrl+scroll to move and zoom, double click to reset.
+
+![Graph](./docs/math-plugin-graph.png)
+
+  Graph settings in the `[math_plugin]` section of the config:
+  ```toml
+  graph_x_min = -10.0       # x range of the first view
+  graph_x_max = 10.0
+  graph_y_min = -10.0       # y range for `x == f(y)` and implicit equations
+  graph_y_max = 10.0
+  graph_samples = 500       # samples of `y == f(x)` and `x == f(y)`
+  graph_grid_samples = 200  # grid size of implicit equations, along the longer side
+  graph_height = 300.0      # height of the plot in pixels
+  ```
 ## pass_plugin
 ![Preview](./docs/password-manager-plugin.png)
 
