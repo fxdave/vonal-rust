@@ -71,7 +71,8 @@ Row options, after an item, like rofi's (`printf` makes \\0 and \\x1f):
 rofi's dmenu options work too, so rofi scripts can switch to vonal:
   -dmenu -p -mesg -a -u -l -i -sep -format -selected-row -select
   -multi-select -password -markup-rows -no-custom -only-match
-  -kb-custom-1 … -kb-custom-19 (exit 10 … 28). Theme options are ignored.
+  -kb-custom-1 … -kb-custom-19 (exit 10 … 28). Theme and window options
+  like -theme-str are refused: vonal's looks are set in its config.
 
 --json reads a list of questions, or an object with them:
   {\"questions\": [...], \"timeout\": 30, \"lines\": 8,
@@ -165,14 +166,27 @@ pub fn parse(args: &[&str], stdin: Option<&str>) -> Result<Parsed, String> {
     Ok(Parsed::Menu(menu))
 }
 
-/// Options of rofi which are only about its looks: they're ignored, with
-/// their value
-const IGNORED_WITH_VALUE: &[&str] = &[
+/// Options of rofi which vonal does anyway: vonal's search ignores case,
+/// only the items can be picked without --text, icons are always shown,
+/// and stdin is always read to the end
+const ALREADY_DONE: &[&str] = &[
+    "-dmenu",
+    "-i",
+    "-case-insensitive",
+    "-no-custom",
+    "-only-match",
+    "-show-icons",
+    "-sync",
+];
+/// Options of rofi about its looks and window. vonal doesn't do them,
+/// so they're refused rather than silently dropped.
+const LOOKS: &[&str] = &[
     "-theme",
     "-theme-str",
     "-window-title",
     "-w",
     "-config",
+    "-no-config",
     "-matching",
     "-ellipsize-mode",
     "-display-columns",
@@ -185,19 +199,8 @@ const IGNORED_WITH_VALUE: &[&str] = &[
     "-icon-theme",
     "-monitor",
     "-m",
-];
-/// Options of rofi which vonal does anyway, or which are only about looks
-const IGNORED: &[&str] = &[
-    "-dmenu",
-    "-i",
-    "-case-insensitive",
-    "-no-custom",
-    "-only-match",
-    "-sync",
-    "-show-icons",
     "-no-fixed-num-lines",
     "-keep-right",
-    "-no-config",
     "-normal-window",
 ];
 
@@ -286,10 +289,13 @@ fn parse_args(args: &[&str]) -> Result<Parsed, String> {
                 };
                 set_action(&mut question.actions, slot - 1, action)?;
             }
-            option if IGNORED_WITH_VALUE.contains(&option) => {
-                value()?;
+            option if ALREADY_DONE.contains(&option) => {}
+            option if LOOKS.contains(&option) => {
+                return Err(format!(
+                    "{option} is a rofi option vonal doesn't support. \
+                     vonal's looks are set in ~/.config/vonal/config.toml"
+                ));
             }
-            option if IGNORED.contains(&option) => {}
             option if option.starts_with('-') && option.len() > 1 => {
                 return Err(format!("unknown option {option}, see `vonalc menu --help`"));
             }
@@ -1219,8 +1225,8 @@ mod tests {
         let menu = menu(&[
             "-dmenu", "-i", "-p", "Run", "-mesg", "Hi", "-a", "1", "-u", "0", "-l", "3",
             "-sep", ",", "-format", "i s", "-selected-row", "1", "-select", "b",
-            "-multi-select", "-markup-rows", "-no-custom", "-only-match", "-theme-str",
-            "window { width: 50%; }", "-kb-custom-2", "Alt+2",
+            "-multi-select", "-markup-rows", "-no-custom", "-only-match", "-kb-custom-2",
+            "Alt+2",
         ]);
         let question = &menu.request.questions[0];
         assert_eq!(question.prompt, "Run");
@@ -1243,7 +1249,10 @@ mod tests {
         assert!(parse_args(&["-kb-custom-0", "Alt+1"]).is_err());
         assert!(parse_args(&["-kb-custom-20", "Alt+1"]).is_err());
         assert!(parse_args(&["-kb-custom-1", "Hyper+1"]).is_err());
-        assert!(parse_args(&["-theme-str"]).is_err());
+        for looks in [&["-theme-str", "window { width: 50%; }"][..], &["-theme", "x"], &["-keep-right"]] {
+            let error = parse_args(looks).unwrap_err();
+            assert!(error.contains("vonal doesn't support"), "{error}");
+        }
         assert!(parse_args(&["-nope"]).is_err());
     }
 
