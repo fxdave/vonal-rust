@@ -188,6 +188,18 @@ impl PluginManager {
         )?;
 
         if self.config_plugins.as_ref() != Some(&plugins) {
+            // checked first, so a wrong name changes nothing, e.g. an open menu stays
+            if let Some(unknown) = plugins
+                .iter()
+                .find(|plugin| !compiled.iter().any(|(name, _)| name == plugin))
+            {
+                return Err(ConfigError::BadEntryError {
+                    name: "plugins",
+                    message: Some(format!(
+                        "The specified plugin named \"{unknown}\" is unknown or vonal is not compiled with it."
+                    )),
+                });
+            }
             // the plugins which stay are kept as they are, e.g. an open menu
             // isn't cancelled and its typed text doesn't go to the others
             let mut old: HashMap<String, Box<dyn Plugin>> = HashMap::new();
@@ -200,17 +212,10 @@ impl PluginManager {
             );
 
             for plugin in &plugins {
-                match compiled.iter().find(|(name, _)| name == plugin) {
-                    Some((name, new)) => {
-                        let plugin = old.remove(*name).unwrap_or_else(*new);
-                        self.plugins.push(plugin)
-                    }
-                    None => return Err(ConfigError::BadEntryError {
-                        name: "plugins",
-                        message: Some(format!(
-                            "The specified plugin named \"{plugin}\" is unknown or vonal is not compiled with it."
-                        )),
-                    })
+                // every name is known, checked above
+                if let Some((name, new)) = compiled.iter().find(|(name, _)| name == plugin) {
+                    let plugin = old.remove(*name).unwrap_or_else(*new);
+                    self.plugins.push(plugin)
                 }
             }
 
@@ -471,5 +476,28 @@ mod tests {
         let mut buffer = [0; 1];
         let error = (&stream).read(&mut buffer).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[cfg(feature = "menu_plugin")]
+    #[test]
+    fn a_wrong_plugin_name_keeps_the_open_menu() {
+        let configure = |manager: &mut PluginManager, plugins: &[&str]| {
+            let mut builder = ConfigBuilder::default();
+            let plugins: Vec<String> = plugins.iter().map(|p| p.to_string()).collect();
+            builder.set("plugins", plugins);
+            manager.configure(builder).map(|_| ())
+        };
+        let mut manager = PluginManager::new();
+        configure(&mut manager, &["menu_plugin"]).unwrap();
+        let (_stream, daemon) = UnixStream::pair().unwrap();
+        let mut query = String::new();
+        let mut ctx = CommandContext::new(&mut query);
+        let args = vec!["--".to_string(), "a".to_string()];
+        manager.run_command("menu", args, None, PluginClient::new(daemon), &mut ctx);
+        assert!(manager.is_modal());
+
+        assert!(configure(&mut manager, &["menu_plugin", "nope"]).is_err());
+        assert!(manager.is_modal());
+        assert_eq!(manager.plugins.len(), 1);
     }
 }
