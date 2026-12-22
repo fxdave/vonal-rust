@@ -172,6 +172,15 @@ fn new_plugin(compiled: &[(&'static str, NewPlugin)], name: &str) -> Option<Box<
     None
 }
 
+/// Whether there's a plugin named `name`
+fn is_known(compiled: &[(&'static str, NewPlugin)], name: &str) -> bool {
+    #[cfg(feature = "plugin_host")]
+    if plugin_host::exists(name) {
+        return true;
+    }
+    compiled.iter().any(|(compiled, _)| *compiled == name)
+}
+
 fn unknown_plugin(name: &str, compiled: &[(&'static str, NewPlugin)]) -> ConfigError {
     let names: Vec<&str> = compiled.iter().map(|(name, _)| *name).collect();
     let message = format!(
@@ -208,13 +217,23 @@ impl PluginManager {
 
     pub fn configure(&mut self, mut builder: ConfigBuilder) -> Result<ConfigBuilder, ConfigError> {
         let compiled = compiled_plugins();
-        let plugins = builder.get_or_create(
+        let mut plugins = builder.get_or_create(
             "plugins",
             compiled
                 .iter()
                 .map(|(name, _)| name.to_string())
                 .collect::<Vec<_>>(),
         )?;
+
+        // when vonal starts, nothing runs yet: the known ones start, so e.g.
+        // `vonalc menu` works while the config is wrong
+        let mut startup_error = None;
+        if self.config_plugins.is_none() {
+            if let Some(name) = plugins.iter().find(|name| !is_known(&compiled, name)) {
+                startup_error = Some(unknown_plugin(name, &compiled));
+                plugins.retain(|name| is_known(&compiled, name));
+            }
+        }
 
         if self.config_plugins.as_ref() != Some(&plugins) {
             // the new ones first: with an unknown one, nothing changes, the
@@ -278,7 +297,10 @@ impl PluginManager {
             builder = i.configure(builder)?
         }
 
-        Ok(builder)
+        match startup_error {
+            Some(error) => Err(error),
+            None => Ok(builder),
+        }
     }
 
     /// A plugin runs alone now, e.g. an open menu
@@ -567,6 +589,24 @@ mod tests {
         // fixed: the open menu is kept
         configure(&mut manager, &["menu_plugin"]).unwrap();
         assert!(manager.is_modal());
+        assert_eq!(manager.plugins.len(), 1);
+    }
+
+    #[cfg(feature = "menu_plugin")]
+    #[test]
+    fn the_known_plugins_start_with_a_wrong_list() {
+        let mut builder = ConfigBuilder::default();
+        builder.set("plugins", vec!["no_such_plugin".to_string(), "menu_plugin".to_string()]);
+        let mut manager = PluginManager::new();
+        assert!(manager.configure(builder.clone()).is_err());
+        assert_eq!(manager.config_plugins, Some(vec!["menu_plugin".to_string()]));
+        let (reply, _) = run(&mut manager, "menu", &["--help"]);
+        let PluginReply::Output(output) = reply else {
+            panic!("expected an output");
+        };
+        assert_eq!(output.exit_code, 0);
+        // saved again, still wrong: still an error, nothing changes
+        assert!(manager.configure(builder).is_err());
         assert_eq!(manager.plugins.len(), 1);
     }
 }
