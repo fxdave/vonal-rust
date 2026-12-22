@@ -120,7 +120,7 @@ A menu for scripts, like `dmenu`, `rofi -dmenu` or `zenity`: `vonalc menu` asks 
     - `active`, `urgent`: `true` makes it blue or red; `nonselectable`: shown, but it can't be picked; `header`: a section title over the items after it; `permanent`: shown whatever is typed
     - a line `\0prompt\x1fTEXT` sets the prompt, and so do `message`, `active` and `urgent` lines
   - actions, other ways to pick an item: `--action LABEL[=KEY]` adds a button to each item and a key like `Alt+d` or `Ctrl+Return`; `--action =KEY` only a key. The first action exits with `10`, the second with `11`, and so on.
-  - rofi scripts can switch to `vonalc menu`: `-dmenu -p -mesg -a -u -l -i -sep -format -selected-row -select -multi-select -password -markup-rows -no-custom -only-match -kb-custom-1` … `-kb-custom-19` work, theme options are ignored
+  - rofi scripts can switch to `vonalc menu`: `-dmenu -p -mesg -a -u -l -i -sep -format -selected-row -select -multi-select -password -markup-rows -no-custom -only-match -kb-custom-1` … `-kb-custom-19` work. Theme and window options like `-theme-str` are refused with exit 2: vonal's looks are set in its config
   - exit status: `0` answered, `1` cancelled (Escape, hidden, timed out, replaced by another menu, or "no" to `--confirm`), `2` error, `10`-`28` picked by an action
   - example commands:
     - `printf 'red\ngreen\n' | vonalc menu --prompt 'Color?'` prints the picked color
