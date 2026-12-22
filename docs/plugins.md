@@ -88,6 +88,7 @@ These are the limits:
 | loading, including its start-up code | 10 s |
 | `configure` | 5 s |
 | a frame (`search`) | 250 ms |
+| a command (`run`, `window-hidden`) | 1 s, 250 ms |
 | memory | 512 MiB |
 | pixels in its images | 64 Mi |
 
