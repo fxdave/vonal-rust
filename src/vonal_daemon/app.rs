@@ -43,7 +43,10 @@ pub struct App {
     pub reset_search_input_cursor: bool,
     prompt_icon: RetainedImage,
     plugin_manager: PluginManager,
-    error: Option<String>,
+    /// Of the config file, until it's fixed
+    config_error: Option<String>,
+    /// Of a plugin, from the last search
+    plugin_error: Option<String>,
     window_visible: bool,
 }
 
@@ -58,7 +61,8 @@ impl App {
             )
             .unwrap(),
             plugin_manager: PluginManager::new(),
-            error: None,
+            config_error: None,
+            plugin_error: None,
             reset_search_input_cursor: false,
             window_visible: false,
         }
@@ -88,8 +92,9 @@ impl App {
         let focused_monitor = focused_monitor.ok();
 
         // Set wallpaper
+        let error = self.shown_error();
         let frame = egui::containers::Frame {
-            fill: if self.error.is_some() || monitor_error.is_some() {
+            fill: if error.is_some() || monitor_error.is_some() {
                 Color32::RED
             } else {
                 self.config.background
@@ -155,12 +160,7 @@ impl App {
 
             if let Some(error) = monitor_error.as_ref() {
                 self.render_error_screen(ui, error);
-            } else if let Some(error) = self
-                .error
-                .as_ref()
-                // a plugin waiting for the user, e.g. a menu, can still be answered
-                .filter(|_| !self.plugin_manager.is_modal())
-            {
+            } else if let Some(error) = error.as_ref() {
                 self.render_error_screen(ui, error);
             } else {
                 self.render_search_screen(ctx, ui, gl_window, &preparation);
@@ -231,8 +231,18 @@ impl App {
         self.window_visible = visible;
     }
 
+    /// The error of the config file, `None` once it's fixed
     pub fn set_error(&mut self, error: Option<String>) {
-        self.error = error;
+        self.config_error = error;
+    }
+
+    /// The error to show instead of the results. A plugin waiting for the
+    /// user, e.g. a menu, can still be answered: the error comes after it.
+    fn shown_error(&self) -> Option<String> {
+        if self.plugin_manager.is_modal() {
+            return None;
+        }
+        self.config_error.clone().or_else(|| self.plugin_error.clone())
     }
 
     pub fn configure(&mut self, mut builder: ConfigBuilder) -> Result<ConfigBuilder, ConfigError> {
@@ -297,7 +307,8 @@ impl App {
             .plugin_manager
             .search(ui, &mut PluginContext::new(&mut self.query, gl_window, ctx));
 
-        self.error = post_operation.error;
+        // only the plugins' error: a config error stays until the config is fixed
+        self.plugin_error = post_operation.error;
     }
 
     fn render_error_screen(&self, ui: &mut egui::Ui, error: &String) {
