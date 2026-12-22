@@ -103,7 +103,7 @@ fn start_socket(tx: &mpsc::Sender<UserEvent>) -> Result<(), Box<dyn Error>> {
                 let wants_answer = commands
                     .0
                     .iter()
-                    .any(|command| matches!(command, Command::Plugin { .. }));
+                    .any(|command| matches!(command, Command::Plugin { .. } | Command::Complete { .. }));
                 let client = wants_answer.then_some(stream);
                 tx.send(UserEvent::CliCommands(commands, client))?
             }
@@ -279,12 +279,17 @@ fn parse_cli(
                 gl_window.window().request_redraw();
             }
             Command::Restart => restart(),
-            Command::Plugin { name, args, stdin } => {
+            Command::Complete { words } => {
+                if let Some(client) = client.take() {
+                    plugins::PluginClient::new(client).completions(app.complete(&words));
+                }
+            }
+            Command::Plugin { name, args, stdin, cwd, env } => {
                 let Some(client) = client.take() else {
                     continue;
                 };
                 let client = plugins::PluginClient::new(client);
-                if app.run_plugin_command(&name, args, stdin, client) {
+                if app.run_plugin_command(&name, args, stdin, client, cwd, env) {
                     // where the user is, like `show`, also from another workspace
                     bring_window(event_loop, gl_window);
                     gl_window.window().focus_window();

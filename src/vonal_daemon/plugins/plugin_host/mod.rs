@@ -34,7 +34,7 @@ use ui::Frame;
 pub(crate) mod bindings {
     wasmtime::component::bindgen!({
         path: "wit",
-        world: "vonal-command-plugin",
+        world: "vonal-completing-plugin",
         imports: { default: trappable },
         additional_derives: [PartialEq],
         with: {
@@ -43,7 +43,7 @@ pub(crate) mod bindings {
         },
     });
 }
-use bindings::exports::vonal::plugin::{command, plugin};
+use bindings::exports::vonal::plugin::{command, completion, plugin};
 
 /// How long a call can take before the plugin is stopped
 const LOAD_LIMIT: Duration = Duration::from_secs(10);
@@ -199,6 +199,7 @@ struct Instance {
     store: Store<HostState>,
     plugin: plugin::Guest,
     command: Option<command::Guest>,
+    completion: Option<completion::Guest>,
     stderr: GuestOutput,
 }
 
@@ -272,6 +273,7 @@ impl WasmPlugin {
             )
         })?;
         let command_indices = command::GuestIndices::new(&pre).ok();
+        let completion_indices = completion::GuestIndices::new(&pre).ok();
 
         let stdout = GuestOutput::new(&self.name, false);
         let stderr = GuestOutput::new(&self.name, true);
@@ -297,10 +299,15 @@ impl WasmPlugin {
             .map(|indices| indices.load(&mut store, &instance))
             .transpose()
             .map_err(failed)?;
+        let completion = completion_indices
+            .map(|indices| indices.load(&mut store, &instance))
+            .transpose()
+            .map_err(failed)?;
         Ok(Box::new(Instance {
             store,
             plugin,
             command,
+            completion,
             stderr,
         }))
     }
@@ -598,6 +605,20 @@ impl Plugin for WasmPlugin {
         if self.command(args, stdin, client, ctx.query) {
             ctx.show_window();
         }
+    }
+
+    fn complete(&mut self, args: &[String]) -> Vec<(String, String)> {
+        if !matches!(&self.state, State::Ready(instance) if instance.completion.is_some()) {
+            return Vec::new();
+        }
+        let result = self.call(FRAME_LIMIT, |instance| match &instance.completion {
+            Some(completion) => completion.call_complete(&mut instance.store, args),
+            None => Ok(Vec::new()),
+        });
+        result.unwrap_or_else(|message| {
+            self.fail(message);
+            Vec::new()
+        })
     }
 
     fn is_modal(&self) -> bool {

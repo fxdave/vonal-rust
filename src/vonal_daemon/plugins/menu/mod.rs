@@ -90,12 +90,14 @@ impl ActiveMenu {
                 Some(stdin) => source.read(stdin),
                 None => source.read(std::io::empty()),
             },
-            Given::Command(command) => source.run(command, "", request.cwd.as_deref()),
+            Given::Command(command) => source.run(command, "", request.cwd.as_deref(), &request.env.0),
         }
         let data = Data {
             text: request.items.clone(),
             loading: request.source != Given::None,
             failure: None,
+            json: request.json,
+            dir: request.cwd.clone(),
         };
         let deadline = request.timeout.and_then(|seconds| Instant::now().checked_add(Duration::from_secs(seconds)));
         let mut menu = Self {
@@ -121,6 +123,22 @@ impl ActiveMenu {
         };
         menu.render();
         menu
+    }
+
+    /// Takes what came of the data
+    fn take(&mut self, event: DataEvent) {
+        if std::mem::take(&mut self.replace) {
+            self.data.text.clear();
+            self.data.failure = None;
+        }
+        match event {
+            DataEvent::Text(text) => self.data.text.push_str(&text),
+            DataEvent::End(failure) => {
+                self.data.loading = false;
+                self.data.failure = failure;
+            }
+        }
+        self.dirty = true;
     }
 
     fn render(&mut self) {
@@ -180,7 +198,7 @@ impl ActiveMenu {
             .collect()
     }
 
-    /// The answer, with the named fields if there are any
+    /// The answer, with the named fields
     fn reply(&self, picked: Vec<String>) -> Result<Reply, String> {
         let mut fields = Map::new();
         for component in &self.components {
@@ -199,8 +217,7 @@ impl ActiveMenu {
             }
             fields.insert(field.name.clone(), value);
         }
-        let is_dialog = self.components.iter().any(|c| matches!(c, Component::Field(_)));
-        Ok(Reply::Answered(picked, is_dialog.then_some(fields)))
+        Ok(Reply::Answered(picked, fields))
     }
 }
 
@@ -244,7 +261,9 @@ impl Plugin for Menu {
     fn run_command(&mut self, args: Vec<String>, _stdin: Option<String>, client: PluginClient, ctx: &mut CommandContext<'_>) {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         match args::parse(&args) {
-            Ok(Some(request)) => {
+            Ok(Some(mut request)) => {
+                request.cwd = ctx.cwd.take();
+                request.env = std::mem::take(&mut ctx.env);
                 self.cancel();
                 ctx.query.clear();
                 self.active = Some(ActiveMenu::new(request, client));
@@ -253,6 +272,10 @@ impl Plugin for Menu {
             Ok(None) => client.reply(PluginOutput::stdout(USAGE.into())),
             Err(error) => client.reply(PluginOutput::error(error)),
         }
+    }
+
+    fn complete(&mut self, args: &[String]) -> Vec<(String, String)> {
+        args::complete(args)
     }
 
     /// While a menu is open it owns the window
@@ -323,7 +346,7 @@ impl Plugin for Menu {
         }
         if let (Some(at), Given::Command(command)) = (menu.rerun_at, &menu.request.source) {
             if now >= at {
-                menu.source.run(command, ctx.query, menu.request.cwd.as_deref());
+                menu.source.run(command, ctx.query, menu.request.cwd.as_deref(), &menu.request.env.0);
                 menu.rerun_at = None;
                 menu.replace = true;
                 menu.data.loading = true;
@@ -333,18 +356,7 @@ impl Plugin for Menu {
             }
         }
         for event in menu.source.poll() {
-            if std::mem::take(&mut menu.replace) {
-                menu.data.text.clear();
-                menu.data.failure = None;
-            }
-            match event {
-                DataEvent::Text(text) => menu.data.text.push_str(&text),
-                DataEvent::End(failure) => {
-                    menu.data.loading = false;
-                    menu.data.failure = failure;
-                }
-            }
-            menu.dirty = true;
+            menu.take(event);
         }
         if menu.dirty {
             let since = now.saturating_duration_since(menu.rendered_at);
@@ -786,15 +798,39 @@ mod tests {
     /// Feeds the data as the frames would
     fn feed(menu: &mut ActiveMenu, events: Vec<DataEvent>) {
         for event in events {
-            match event {
-                DataEvent::Text(text) => menu.data.text.push_str(&text),
-                DataEvent::End(failure) => {
-                    menu.data.loading = false;
-                    menu.data.failure = failure;
-                }
-            }
+            menu.take(event);
         }
         menu.render();
+    }
+
+    #[test]
+    fn the_data_command_runs_where_vonalc_does() {
+        let (stream, daemon) = UnixStream::pair().unwrap();
+        let (mut query, mut plugin) = (String::new(), Menu::new());
+        let mut ctx = CommandContext::new(&mut query);
+        ctx.cwd = Some("/".into());
+        ctx.env = crate::common::Env(vec![("VONAL_TEST_CALLER".into(), "hi".into())]);
+        let args = ["--data", "echo \"$VONAL_TEST_CALLER $(pwd)\""].map(String::from).to_vec();
+        plugin.run_command(args, None, PluginClient::new(daemon), &mut ctx);
+        let menu = plugin.active.as_mut().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while menu.data.loading && Instant::now() < deadline {
+            let events = menu.source.poll();
+            feed(menu, events);
+        }
+        assert_eq!(rows(menu), ["hi /"]);
+        drop(stream);
+    }
+
+    #[test]
+    fn a_dialog_doesnt_wait_for_stdin() {
+        let (menu, stream) = menu(&["--template", "{% if loading %}<Text>…</Text>{% endif %}<Button>OK</Button>"]);
+        assert_eq!(menu.request.source, Given::None);
+        assert!(!menu.data.loading && rows(&menu) == ["?"]);
+        // the client isn't asked for its stdin
+        stream.set_nonblocking(true).unwrap();
+        let error = std::io::Read::read(&mut &stream, &mut [0; 1]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
     }
 
     #[test]
@@ -835,7 +871,7 @@ mod tests {
         assert_eq!(menu.focus.as_deref(), Some("a"));
         assert!(menu.restore);
         assert_eq!(menu.fields["copy"], false);
-        assert_eq!(menu.reply(vec!["b".into()]), Ok(Reply::Answered(vec!["b".into()], Some(menu.fields.clone()))));
+        assert_eq!(menu.reply(vec!["b".into()]), Ok(Reply::Answered(vec!["b".into()], menu.fields.clone())));
     }
 
     #[test]
@@ -845,7 +881,7 @@ mod tests {
         menu.checked.clear();
         menu.render();
         assert!(menu.checked.is_empty());
-        assert_eq!(menu.reply(vec!["a".into()]), Ok(Reply::Answered(vec!["a".into()], None)));
+        assert_eq!(menu.reply(vec!["a".into()]), Ok(Reply::Answered(vec!["a".into()], Map::new())));
     }
 
     #[test]
@@ -853,7 +889,7 @@ mod tests {
         let template = "<Input name=\"delay\" label=\"Delay\" type=\"number\"/><Button>Go</Button>";
         let (mut menu, _stream) = menu(&["--template", template, "x"]);
         let answer = |menu: &ActiveMenu| menu.reply(vec!["Go".into()]).map(|reply| match reply {
-            Reply::Answered(_, fields) => fields.unwrap()["delay"].clone(),
+            Reply::Answered(_, fields) => fields["delay"].clone(),
             Reply::Cancelled => Value::Null,
         });
         assert_eq!(answer(&menu), Ok(Value::Null));

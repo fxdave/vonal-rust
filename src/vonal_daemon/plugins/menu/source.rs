@@ -54,12 +54,16 @@ impl Source {
         });
     }
 
-    /// Runs the command with `sh -c`, the query in `$VONAL_QUERY`. The
-    /// previous run is stopped, and what it still sends is dropped.
-    pub fn run(&mut self, command: &str, query: &str, dir: Option<&str>) {
+    /// Runs the command with `sh -c` in `dir`, with `env` (of `vonalc`) and the
+    /// query in `$VONAL_QUERY`. The previous run is stopped, and what it still
+    /// sends is dropped.
+    pub fn run(&mut self, command: &str, query: &str, dir: Option<&str>, env: &[(String, String)]) {
         self.stop();
         self.run += 1;
         let mut process = Command::new("sh");
+        if !env.is_empty() {
+            process.env_clear().envs(env.iter().cloned());
+        }
         process
             .args(["-c", command])
             .env("VONAL_QUERY", query)
@@ -196,27 +200,32 @@ mod tests {
     fn the_query_is_in_the_environment_only() {
         let mut source = Source::new();
         let query = "$(touch /tmp/vonal-injected) `id` \"'; echo no";
-        source.run("printf '%s' \"$VONAL_QUERY\"", query, None);
+        source.run("printf '%s' \"$VONAL_QUERY\"", query, None, &[]);
         assert_eq!(until_end(&mut source), (query.to_string(), None));
         assert!(!std::path::Path::new("/tmp/vonal-injected").exists());
-        source.run("pwd", "", Some("/"));
+        source.run("pwd", "", Some("/"), &[]);
         assert_eq!(until_end(&mut source).0, "/\n");
+        // the environment of `vonalc`, instead of the daemon's
+        let path = std::env::var("PATH").unwrap();
+        let env = [("VONAL_TEST_CALLER".to_string(), "from vonalc".to_string()), ("PATH".to_string(), path)];
+        source.run("echo \"$VONAL_TEST_CALLER|$VONAL_QUERY|${HOME-none}\"", "q", None, &env);
+        assert_eq!(until_end(&mut source).0, "from vonalc|q|none\n");
     }
 
     #[test]
     fn a_new_run_stops_the_old_one() {
         let mut source = Source::new();
-        source.run("echo old; sleep 5; echo late", "", None);
+        source.run("echo old; sleep 5; echo late", "", None, &[]);
         std::thread::sleep(Duration::from_millis(200));
         let group = source.running.unwrap();
-        source.run("echo \"new $VONAL_QUERY\"", "b", None);
+        source.run("echo \"new $VONAL_QUERY\"", "b", None, &[]);
         // what the old run sent is dropped
         assert_eq!(until_end(&mut source), ("new b\n".into(), None));
         std::thread::sleep(Duration::from_millis(100));
         // SAFETY: only asks whether the group exists
         assert_ne!(unsafe { libc::kill(-group, 0) }, 0, "the old run is still running");
         // stopped with the menu too
-        source.run("sleep 5", "", None);
+        source.run("sleep 5", "", None, &[]);
         let group = source.running.unwrap();
         drop(source);
         std::thread::sleep(Duration::from_millis(100));
@@ -226,9 +235,9 @@ mod tests {
     #[test]
     fn a_failing_command_tells_why() {
         let mut source = Source::new();
-        source.run("echo partial; echo 'no such thing' >&2; exit 3", "", None);
+        source.run("echo partial; echo 'no such thing' >&2; exit 3", "", None, &[]);
         assert_eq!(until_end(&mut source), ("partial\n".into(), Some("no such thing".into())));
-        source.run("exit 4", "", None);
+        source.run("exit 4", "", None, &[]);
         assert!(until_end(&mut source).1.unwrap().contains("4"));
     }
 }

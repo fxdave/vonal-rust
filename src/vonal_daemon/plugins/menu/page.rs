@@ -8,7 +8,7 @@
 //! ```
 
 use egui::{Key, Modifiers};
-use minijinja::{AutoEscape, Environment};
+use minijinja::{AutoEscape, Environment, ErrorKind};
 use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -146,6 +146,10 @@ pub struct Data {
     pub loading: bool,
     /// Why the data command failed
     pub failure: Option<String>,
+    /// It's JSON, or JSON Lines
+    pub json: bool,
+    /// Where relative paths of `<Row file>` are
+    pub dir: Option<String>,
 }
 
 impl Data {
@@ -162,8 +166,7 @@ impl Data {
     fn context(&self) -> (Value, Option<String>) {
         let mut items = Vec::new();
         let mut error = None;
-        // JSON if it starts like it, a document or JSON Lines
-        if self.text.trim_start().starts_with(['{', '[']) {
+        if self.json {
             for value in serde_json::Deserializer::from_str(&self.text).into_iter::<Value>() {
                 match value {
                     Ok(value) => items.push(value),
@@ -200,31 +203,56 @@ pub fn components(template: Option<&str>, data: &Data) -> Vec<Component> {
     };
     let (context, error) = data.context();
     components.extend(error.map(Component::Error));
-    match render(template, &context) {
+    match render(template, &context, data.dir.as_deref()) {
         Ok(rendered) => components.extend(rendered),
         Err(error) => components.push(Component::Error(error)),
     }
     components
 }
 
-/// Whether the template works, with no data yet
+/// Whether the template works, with no data yet. A mistake which depends
+/// on the data, like a missing field, is shown in the menu when it comes.
 pub fn check(template: &str) -> Result<(), String> {
     let data = Data {
         loading: true,
         ..Default::default()
     };
-    render(template, &data.context().0).map(|_| ())
+    let rendered = match env().render_str(template, data.context().0) {
+        Err(error) if matches!(error.kind(), ErrorKind::InvalidOperation | ErrorKind::UndefinedError) => return Ok(()),
+        rendered => rendered.map_err(|error| describe(&error))?,
+    };
+    markup(template, &rendered, None).map(|_| ())
 }
 
-fn render(template: &str, context: &Value) -> Result<Vec<Component>, String> {
+/// Whether the template shows the data, or only uses `loading`
+pub fn uses_data(template: &str) -> bool {
+    match Environment::new().template_from_str(template) {
+        Ok(template) => template.undeclared_variables(false).iter().any(|name| ["lines", "items", "data"].contains(&name.as_str())),
+        Err(_) => true,
+    }
+}
+
+/// A mistake of a Jinja template, and where it is
+pub fn describe(error: &minijinja::Error) -> String {
+    let detail = error.detail().map(|d| format!(": {d}")).unwrap_or_default();
+    format!("template line {}: {}{detail}", error.line().unwrap_or(1), error.kind())
+}
+
+fn env() -> Environment<'static> {
     let mut env = Environment::new();
     env.set_auto_escape_callback(|_| AutoEscape::Html);
-    let rendered = env.render_str(template, context).map_err(|error| {
-        let detail = error.detail().map(|d| format!(": {d}")).unwrap_or_default();
-        format!("template line {}: {}{detail}", error.line().unwrap_or(1), error.kind())
-    })?;
-    let nodes = parse_xml(&rendered).map_err(|error| error.locate(template, &rendered))?;
-    read(&nodes).map_err(|error| error.locate(template, &rendered))
+    env
+}
+
+fn render(template: &str, context: &Value, dir: Option<&str>) -> Result<Vec<Component>, String> {
+    let rendered = env().render_str(template, context).map_err(|error| describe(&error))?;
+    markup(template, &rendered, dir)
+}
+
+/// The components of the rendered template
+fn markup(template: &str, rendered: &str, dir: Option<&str>) -> Result<Vec<Component>, String> {
+    let nodes = parse_xml(rendered).map_err(|error| error.locate(template, rendered))?;
+    read(&nodes, dir).map_err(|error| error.locate(template, rendered))
 }
 
 // XML: elements, attributes which may be bare (`checked`), text, entities
@@ -436,7 +464,7 @@ const COMPONENTS: &[(&str, &[&str])] = &[
     ("Heading", &[]),
     ("Text", &[]),
     ("Image", &["src"]),
-    ("Row", &["value", "icon", "description", "selected", "disabled", "active", "urgent"]),
+    ("Row", &["value", "file", "icon", "description", "selected", "disabled", "active", "urgent"]),
     ("Button", &["value", "key"]),
     ("Select", &["name", "label", "options", "value", "multiple"]),
     ("Checkbox", &["name", "label", "checked"]),
@@ -543,7 +571,7 @@ fn button(element: &Element) -> Result<Button, Error> {
 }
 
 /// The components of the rendered template
-fn read(nodes: &[Node]) -> Result<Vec<Component>, Error> {
+fn read(nodes: &[Node], dir: Option<&str>) -> Result<Vec<Component>, Error> {
     let mut components = Vec::new();
     for node in nodes {
         let element = match node {
@@ -594,11 +622,18 @@ fn read(nodes: &[Node]) -> Result<Vec<Component>, Error> {
                     check_element(child, &["Button"], "<Row>")?;
                     buttons.push(button(child)?);
                 }
-                let value = attr(element, "value").map(str::to_string);
+                let file = attr(element, "file").filter(|file| !file.is_empty());
+                let value = attr(element, "value").or(file).map(str::to_string);
+                let label = match (label.is_empty(), file) {
+                    (true, Some(file)) => with_tilde(file),
+                    (true, None) => value.clone().unwrap_or_default(),
+                    (false, _) => label,
+                };
+                let icon = attr(element, "icon").filter(|i| !i.is_empty()).map(str::to_string);
                 Component::Row(Row {
-                    label: if label.is_empty() { value.clone().unwrap_or_default() } else { label.clone() },
-                    value: value.unwrap_or(label),
-                    icon: attr(element, "icon").filter(|i| !i.is_empty()).map(str::to_string),
+                    value: value.unwrap_or_else(|| label.clone()),
+                    label,
+                    icon: icon.or_else(|| file.map(|file| file_icon(file, dir))),
                     description: attr(element, "description").unwrap_or_default().into(),
                     selected: flag(element, "selected")?,
                     disabled: flag(element, "disabled")?,
@@ -641,16 +676,55 @@ fn read(nodes: &[Node]) -> Result<Vec<Component>, Error> {
     Ok(components)
 }
 
+/// The icons of the files' extensions: their MIME type's, then a generic one
+const FILE_ICONS: &[(&str, &str)] = &[
+    ("png", "image-png,image-x-generic"),
+    ("jpg jpeg", "image-jpeg,image-x-generic"),
+    ("gif webp bmp svg", "image-x-generic"),
+    ("mp3 ogg opus flac wav m4a", "audio-x-generic"),
+    ("mp4 mkv webm avi mov", "video-x-generic"),
+    ("html htm", "text-html,text-x-generic"),
+    ("sh py rs js ts c h cpp go", "text-x-script,text-x-generic"),
+    ("pdf", "application-pdf,x-office-document"),
+    ("odt doc docx rtf", "x-office-document"),
+    ("ods xls xlsx csv", "x-office-spreadsheet"),
+    ("odp ppt pptx", "x-office-presentation"),
+    ("zip tar gz xz zst bz2 7z rar", "package-x-generic"),
+];
+
+/// A folder, or the icon of the file's type from its extension
+fn file_icon(file: &str, dir: Option<&str>) -> String {
+    let path = match (file.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => std::path::Path::new(&home).join(rest),
+        _ => std::path::Path::new(dir.unwrap_or("")).join(file),
+    };
+    if path.is_dir() {
+        return "folder".into();
+    }
+    let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let found = FILE_ICONS.iter().find(|(extensions, _)| extensions.split(' ').any(|e| e == extension));
+    found.map_or("text-x-generic", |(_, icon)| icon).to_string()
+}
+
+/// The path with `~` for the home directory
+fn with_tilde(path: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    match path.strip_prefix(home.trim_end_matches('/')) {
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("~{rest}"),
+        _ => path.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn data(text: &str, loading: bool) -> Data {
-        Data {
-            text: text.into(),
-            loading,
-            failure: None,
-        }
+        Data { text: text.into(), loading, ..Default::default() }
+    }
+
+    fn json(text: &str, loading: bool) -> Data {
+        Data { json: true, ..data(text, loading) }
     }
 
     fn render_with(template: &str, text: &str) -> Vec<Component> {
@@ -688,8 +762,11 @@ mod tests {
 
     #[test]
     fn each_kind_of_data() {
-        let template = "{% for line in lines %}<Row>{{ line }}</Row>{% endfor %}";
-        assert_eq!(labels(&render_with(template, "x\ny\n")), ["x=x", "y=y"]);
+        let template = "{% for line in lines %}<Row>{{ line }}</Row>{% endfor %}<Text>{{ items|length }} {{ data|length }}</Text>";
+        assert_eq!(labels(&render_with(template, "x\ny\n")), ["x=x", "y=y", "text 0 0"]);
+        // only lines without --json, even if they look like JSON
+        assert_eq!(labels(&render_with(template, "[draft] notes.txt\n{a}\n")), ["[draft] notes.txt=[draft] notes.txt", "{a}={a}", "text 0 0"]);
+        let render_with = |template: &str, text: &str| components(Some(template), &json(text, false));
         // JSON Lines
         let template = "{% for item in items %}<Row value=\"{{ item.id }}\">{{ item.name }}</Row>{% endfor %}";
         let rows = render_with(template, "{\"id\": 1, \"name\": \"one\"}\n{\"id\": 2, \"name\": \"two\"}\n");
@@ -700,12 +777,40 @@ mod tests {
         assert_eq!(labels(&rows), ["# Places", "Home=/home"]);
         // `data | items` works before the data comes
         let template = "{% if loading %}<Text>Loading</Text>{% endif %}{% for k, v in data | items %}<Row>{{ k }}</Row>{% endfor %}";
-        assert_eq!(labels(&components(Some(template), &data("", true))), ["text Loading"]);
-        assert_eq!(labels(&components(Some(template), &data("{\"a\": 1, \"b\"", true))), ["text Loading"]);
+        assert_eq!(labels(&components(Some(template), &json("", true))), ["text Loading"]);
+        assert_eq!(labels(&components(Some(template), &json("{\"a\": 1, \"b\"", true))), ["text Loading"]);
         assert_eq!(labels(&render_with(template, "{\"a\": 1}")), ["a=a"]);
         // broken JSON, once it's all there
         let rows = render_with(template, "{\"a\": 1,");
         assert!(matches!(&rows[0], Component::Error(e) if e.starts_with("the data isn't JSON")), "{rows:?}");
+    }
+
+    #[test]
+    fn rows_of_files() {
+        let dir = std::env::temp_dir().join(format!("vonal-menu-files-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("photos.png")).unwrap();
+        let home = std::env::var("HOME").unwrap();
+        let template = "{% for f in lines %}<Row file=\"{{ f }}\"/>{% endfor %}\
+                        <Row file=\"a.pdf\" value=\"v\" icon=\"star\">Mine</Row>";
+        let text = format!("{home}/a.PNG\n{home}/notes.txt\nphotos.png\n/x/Report.pdf\n/x/{home}/music.flac\n/x/noext\n");
+        let data = Data { dir: Some(dir.to_string_lossy().into()), ..data(&text, false) };
+        let rows: Vec<(String, String, String)> = components(Some(template), &data)
+            .iter()
+            .map(|c| (row(c).label.clone(), row(c).value.clone(), row(c).icon.clone().unwrap()))
+            .collect();
+        let expected = [
+            ("~/a.PNG".into(), format!("{home}/a.PNG"), "image-png,image-x-generic"),
+            ("~/notes.txt".into(), format!("{home}/notes.txt"), "text-x-generic"),
+            // relative to where vonalc runs: a directory
+            ("photos.png".into(), "photos.png".into(), "folder"),
+            ("/x/Report.pdf".into(), "/x/Report.pdf".into(), "application-pdf,x-office-document"),
+            (format!("/x/{home}/music.flac"), format!("/x/{home}/music.flac"), "audio-x-generic"),
+            ("/x/noext".into(), "/x/noext".into(), "text-x-generic"),
+            ("Mine".into(), "v".into(), "star"),
+        ];
+        let expected: Vec<(String, String, String)> = expected.into_iter().map(|(l, v, i)| (l, v, i.to_string())).collect();
+        assert_eq!(rows, expected);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -779,7 +884,7 @@ mod tests {
         assert_eq!(error("<Row icn=\"x\">a</Row>"), "template line 1, column 6: <Row> has no attribute icn, did you mean icon?");
         assert_eq!(
             error("<Row zzz>a</Row>"),
-            "template line 1, column 6: <Row> has no attribute zzz, it can have value, icon, description, selected, disabled, active, urgent"
+            "template line 1, column 6: <Row> has no attribute zzz, it can have value, file, icon, description, selected, disabled, active, urgent"
         );
         assert_eq!(error("<Row disabled=\"no\">a</Row>"), "template line 1, column 6: disabled is true or false, not \"no\"");
         assert_eq!(error("<Row>a</Text>"), "template line 1, column 7: expected </Row>, found </Text>");
@@ -793,6 +898,9 @@ mod tests {
         assert_eq!(error("{{ '<' | safe }}{{ 'Bad/>' | safe }}"), "rendered line 1, column 1: unknown component <Bad>\n  <Bad/>");
         assert!(check("<Row>{% if loading %}</Text>{% endif %}</Row>").unwrap_err().contains("found </Text>"));
         assert!(check("<Row>a</Row>").is_ok());
+        // the fields of JSON data are only there when it comes
+        assert!(check("{% for k, v in places|items %}<Row>{{ k }}</Row>{% endfor %}").is_ok());
+        assert!(check("{{ x|nofilter }}").is_err());
     }
 
     #[test]

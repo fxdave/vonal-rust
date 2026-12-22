@@ -32,12 +32,28 @@ pub enum Command {
         args: Vec<String>,
         /// Only sent when the plugin asked for it with `PluginReply::NeedsStdin`
         stdin: Option<String>,
+        /// Where `vonalc` runs, and its environment, e.g. for the commands of a menu
+        cwd: Option<String>,
+        env: Env,
     },
+    /// `vonalc __complete <words…>`: the candidates for the last word, which is
+    /// being typed. The first word is a command. Answered with `PluginReply::Completions`.
+    Complete { words: Vec<String> },
+}
+
+/// Environment variables. Their values are never logged: they may be secrets.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Env(pub Vec<(String, String)>);
+
+impl std::fmt::Debug for Env {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Env({} variables)", self.0.len())
+    }
 }
 
 /// The commands of vonal itself. Any other first argument of `vonalc` is a plugin's command.
 #[allow(dead_code)]
-pub const BUILT_IN_COMMANDS: [&str; 5] = ["show", "hide", "toggle", "set_query", "restart"];
+pub const BUILT_IN_COMMANDS: [&str; 7] = ["show", "hide", "toggle", "set_query", "restart", "completions", "__complete"];
 
 fn parse_command(
     command: &str,
@@ -101,6 +117,8 @@ pub enum PluginReply {
     /// The plugin reads stdin as it comes: the client copies it to the
     /// connection, closes its writing side at the end, and waits for the output
     StreamStdin,
+    /// The answer to `Command::Complete`: each candidate, and its description
+    Completions(Vec<(String, String)>),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

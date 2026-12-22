@@ -12,7 +12,7 @@ use wasmtime::{
     Config, Engine,
 };
 
-use super::{bindings::VonalCommandPlugin, host::HostState};
+use super::{bindings::VonalCompletingPlugin, host::HostState};
 
 pub struct Runtime {
     pub engine: Engine,
@@ -43,7 +43,7 @@ impl Runtime {
 
         let mut linker = Linker::new(&engine);
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
-        VonalCommandPlugin::add_to_linker::<_, HasSelf<HostState>>(&mut linker, |state| state)?;
+        VonalCompletingPlugin::add_to_linker::<_, HasSelf<HostState>>(&mut linker, |state| state)?;
 
         let watchdog = Arc::new(Watchdog::default());
         let thread_watchdog = watchdog.clone();

@@ -10,7 +10,7 @@ use std::{
     process::ExitCode,
 };
 
-use crate::common::{Command, Commands, PluginOutput, PluginReply, EXIT_ERROR};
+use crate::common::{Command, Commands, Env, PluginOutput, PluginReply, EXIT_ERROR};
 
 pub trait ClientPlugin {
     /// The arguments sent to the daemon, e.g. with what only `vonalc` knows
@@ -32,6 +32,11 @@ pub trait ClientPlugin {
         Ok(input)
     }
 
+    /// Candidates which only `vonalc` knows, like its files, instead of the daemon's
+    fn complete(&self, _args: &[String]) -> Option<Vec<(String, String)>> {
+        None
+    }
+
     /// Prints the output of the plugin, and returns the exit code of `vonalc`
     fn print(&self, output: PluginOutput) -> ExitCode {
         print!("{}", output.stdout);
@@ -44,8 +49,7 @@ pub trait ClientPlugin {
 struct Generic;
 impl ClientPlugin for Generic {}
 
-/// `vonalc menu`: a template file and the data command are where the
-/// script is, not where the daemon is
+/// `vonalc menu`: a template file is where the script is, not where the daemon is
 struct Menu;
 impl ClientPlugin for Menu {
     fn args(&self, args: &[String]) -> Result<Vec<String>, String> {
@@ -77,14 +81,23 @@ impl ClientPlugin for Menu {
                 _ => sent.push(arg.clone()),
             }
         }
-        if let Ok(dir) = std::env::current_dir() {
-            sent.extend(["--cwd".into(), dir.to_string_lossy().into_owned()]);
-        }
         Ok(sent)
+    }
+
+    /// The files of `--template @FILE`
+    fn complete(&self, args: &[String]) -> Option<Vec<(String, String)>> {
+        let (word, before) = args.split_last()?;
+        let prefix = match word.split_once('@') {
+            Some(("", _)) if before.last().is_some_and(|arg| arg == "--template") => "@",
+            Some(("--template=", _)) => "--template=@",
+            _ => return None,
+        };
+        let files = crate::complete::files(&word[prefix.len()..]);
+        Some(files.into_iter().map(|file| (format!("{prefix}{file}"), String::new())).collect())
     }
 }
 
-fn client_part(name: &str) -> Box<dyn ClientPlugin> {
+pub fn client_part(name: &str) -> Box<dyn ClientPlugin> {
     match name {
         "menu" => Box::new(Menu),
         _ => Box::new(Generic),
@@ -116,12 +129,15 @@ fn request(
             name: name.into(),
             args: args.clone(),
             stdin: stdin.clone(),
+            cwd: std::env::current_dir().ok().map(|dir| dir.to_string_lossy().into_owned()),
+            env: Env(std::env::vars().collect()),
         }]);
         let mut stream = crate::send_open(&commands)?;
         match read_reply(&mut stream)? {
             PluginReply::Output(output) => return Ok(output),
             PluginReply::NeedsStdin if stdin.is_none() => stdin = Some(plugin.read_stdin()?),
             PluginReply::NeedsStdin => return Err("the plugin asked for stdin again".into()),
+            PluginReply::Completions(_) => return Err("vonal answered something else".into()),
             PluginReply::StreamStdin => {
                 stream_stdin(&stream)?;
                 return match read_reply(&mut stream)? {

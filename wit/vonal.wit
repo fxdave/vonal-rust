@@ -413,6 +413,15 @@ interface command {
     window-hidden: func();
 }
 
+/// Optional, for a plugin with a command: completes its arguments in a
+/// shell, see `vonalc completions`. A plugin without it still works.
+interface completion {
+    /// The candidates for the last of `args`, which is being typed: each
+    /// one and its description, which can be empty. The shell keeps the
+    /// ones which start with what was typed.
+    complete: func(args: list<string>) -> list<tuple<string, string>>;
+}
+
 /// A plugin
 world vonal-plugin {
     import config;
@@ -427,4 +436,10 @@ world vonal-command-plugin {
     include vonal-plugin;
     import client;
     export command;
+}
+
+/// A plugin with a `vonalc` command, which completes its arguments
+world vonal-completing-plugin {
+    include vonal-command-plugin;
+    export completion;
 }

@@ -258,3 +258,33 @@ fn commands_cannot_shadow_vonals() {
     assert!(!is_valid_command(""));
     assert!(!is_valid_command("--help"));
 }
+
+#[test]
+fn completes_with_its_optional_export() {
+    // `complete` gives [("--fast", "go fast")], whatever the arguments
+    let completing = component(OK, "")
+        .replace(
+            "    (func (export \"configure\")",
+            "    (data (i32.const 64) \"\\50\\00\\00\\00\\01\\00\\00\\00\")
+    (data (i32.const 80) \"\\60\\00\\00\\00\\06\\00\\00\\00\\68\\00\\00\\00\\07\\00\\00\\00\")
+    (data (i32.const 96) \"--fast\\00\\00go fast\")
+    (func (export \"complete\") (param i32 i32) (result i32) (i32.const 64))
+    (func (export \"configure\")",
+        )
+        .replace(
+            "  (export \"vonal:plugin/plugin@0.1.0\" (instance $exports))",
+            "  (export \"vonal:plugin/plugin@0.1.0\" (instance $exports))
+  (func $complete (param \"args\" (list string)) (result (list (tuple string string)))
+    (canon lift (core func $plugin \"complete\") (memory (core memory $libc \"mem\")) (realloc (core func $libc \"realloc\"))))
+  (instance $completion (export \"complete\" (func $complete)))
+  (export \"vonal:plugin/completion@0.1.0\" (instance $completion))",
+        );
+    let (mut completing, result) = plugin("completing", &completing, "");
+    assert!(result.is_ok() && failure(&completing).is_none(), "{:?}", failure(&completing));
+    let args = ["--f".to_string()];
+    assert_eq!(completing.complete(&args), [("--fast".to_string(), "go fast".to_string())]);
+    // without it, nothing
+    let (mut plain, _) = plugin("plain", &component(OK, ""), "");
+    assert!(plain.complete(&args).is_empty());
+    assert!(failure(&plain).is_none());
+}

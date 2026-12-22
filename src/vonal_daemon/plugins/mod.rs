@@ -135,6 +135,11 @@ pub trait Plugin {
     ) {
         client.reply(PluginOutput::error("vonal: this plugin has no command"));
     }
+    /// The candidates for the last of the command's arguments, which is being
+    /// typed in a shell, each with a description, which may be empty
+    fn complete(&mut self, _args: &[String]) -> Vec<(String, String)> {
+        Vec::new()
+    }
     /// While it's true, only this plugin runs, e.g. while it waits for the user
     fn is_modal(&self) -> bool {
         false
@@ -328,6 +333,36 @@ impl PluginManager {
         }
     }
 
+    /// The plugin of `vonalc <name>`
+    fn command_plugin(&mut self, name: &str) -> Option<&mut Box<dyn Plugin>> {
+        // vonal's own plugins first: a WebAssembly plugin can't take their commands
+        let compiled: Vec<&str> = compiled_plugins().iter().map(|(name, _)| *name).collect();
+        let listed = self.config_plugins.iter().flatten();
+        let names = self.plugins.iter().zip(listed).map(|(_, name)| name);
+        let is_compiled: Vec<bool> = names
+            .chain(&self.command_plugin_names)
+            .map(|name| compiled.contains(&name.as_str()))
+            .collect();
+        self.all_plugins()
+            .enumerate()
+            .filter(|(_, plugin)| plugin.command_name() == Some(name))
+            .min_by_key(|(i, _)| !is_compiled.get(*i).copied().unwrap_or(true))
+            .map(|(_, plugin)| plugin)
+    }
+
+    /// The candidates for the last of the words of `vonalc`: the commands of
+    /// the plugins, or the arguments of one
+    pub fn complete(&mut self, words: &[String]) -> Vec<(String, String)> {
+        match words {
+            [] | [_] => self
+                .all_plugins()
+                .filter_map(|plugin| plugin.command_name())
+                .map(|name| (name.to_string(), "plugin command".to_string()))
+                .collect(),
+            [name, args @ ..] => self.command_plugin(name).map_or(Vec::new(), |plugin| plugin.complete(args)),
+        }
+    }
+
     /// Runs `vonalc <name> [args…]`
     pub fn run_command(
         &mut self,
@@ -337,22 +372,7 @@ impl PluginManager {
         client: PluginClient,
         ctx: &mut CommandContext<'_>,
     ) {
-        // vonal's own plugins first: a WebAssembly plugin can't take their commands
-        let compiled: Vec<&str> = compiled_plugins().iter().map(|(name, _)| *name).collect();
-        let listed = self.config_plugins.iter().flatten();
-        let names = self.plugins.iter().zip(listed).map(|(_, name)| name);
-        let is_compiled: Vec<bool> = names
-            .chain(&self.command_plugin_names)
-            .map(|name| compiled.contains(&name.as_str()))
-            .collect();
-        let mut plugins: Vec<(bool, &mut Box<dyn Plugin>)> = self
-            .all_plugins()
-            .enumerate()
-            .map(|(i, plugin)| (is_compiled.get(i).copied().unwrap_or(true), plugin))
-            .filter(|(_, plugin)| plugin.command_name() == Some(name))
-            .collect();
-        plugins.sort_by_key(|(is_compiled, _)| !is_compiled);
-        match plugins.into_iter().next().map(|(_, plugin)| plugin) {
+        match self.command_plugin(name) {
             Some(plugin) => plugin.run_command(args, stdin, client, ctx),
             None => client.reply(PluginOutput::error(format!(
                 "vonalc: unknown command \"{name}\". It's not a command of vonal, \
@@ -487,6 +507,21 @@ mod tests {
         let (reply, wants_window) = run(&mut manager, "echo", &["a", "b"]);
         assert_eq!(reply, PluginReply::Output(PluginOutput::stdout("a b".into())));
         assert!(wants_window);
+    }
+
+    #[cfg(feature = "menu_plugin")]
+    #[test]
+    fn completes_the_commands_and_their_arguments() {
+        let mut manager = PluginManager::new();
+        manager.plugins.push(Box::new(Echo));
+        manager.plugins.push(Box::new(menu::Menu::new()));
+        let words = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<_>>();
+        let names: Vec<String> = manager.complete(&words(&[""])).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["echo", "menu"]);
+        let options = manager.complete(&words(&["menu", "--"]));
+        assert!(options.contains(&("--multi".into(), "pick several items".into())), "{options:?}");
+        assert!(manager.complete(&words(&["echo", ""])).is_empty());
+        assert!(manager.complete(&words(&["nope", ""])).is_empty());
     }
 
     #[test]

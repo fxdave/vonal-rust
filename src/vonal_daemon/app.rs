@@ -8,6 +8,7 @@ use egui_extras::RetainedImage;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 
 use crate::{
+    common::Env,
     config::{ConfigBuilder, ConfigError, Dimension},
     plugins::{CommandContext, PluginClient, PluginContext, PluginManager, Preparation},
     theme::list::ListState,
@@ -217,10 +218,18 @@ impl App {
         args: Vec<String>,
         stdin: Option<String>,
         client: PluginClient,
+        cwd: Option<String>,
+        env: Env,
     ) -> bool {
         let mut ctx = CommandContext::new(&mut self.query);
+        (ctx.cwd, ctx.env) = (cwd, env);
         self.plugin_manager.run_command(name, args, stdin, client, &mut ctx);
         ctx.wants_window()
+    }
+
+    /// The candidates for the last of the words of `vonalc`, the first is a plugin's command
+    pub fn complete(&mut self, words: &[String]) -> Vec<(String, String)> {
+        self.plugin_manager.complete(words)
     }
 
     /// Tells the plugins when the window was hidden

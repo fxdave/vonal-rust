@@ -5,6 +5,7 @@ use crate::common::{CommandParseResult, Commands, BUILT_IN_COMMANDS};
 
 #[path = "../common.rs"]
 mod common;
+mod complete;
 mod plugins;
 
 fn main() -> ExitCode {
@@ -12,9 +13,12 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
 
     // anything else is a plugin's command, which takes every argument after it
-    if let Some((name, plugin_args)) = args.split_first() {
-        if !BUILT_IN_COMMANDS.contains(&name.as_str()) {
-            return plugins::run(name, plugin_args);
+    if let Some((name, rest)) = args.split_first() {
+        match name.as_str() {
+            "completions" => return complete::print_script(rest.first().map(String::as_str)),
+            "__complete" => return complete::run(rest),
+            name if !BUILT_IN_COMMANDS.contains(&name) => return plugins::run(name, rest),
+            _ => {}
         }
     }
 

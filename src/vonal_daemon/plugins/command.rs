@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use crate::common::{PluginOutput, PluginReply};
+use crate::common::{Env, PluginOutput, PluginReply};
 
 /// The connection of a `vonalc` waiting for a plugin's answer.
 /// When it's dropped without an answer, the command is cancelled.
@@ -25,6 +25,11 @@ impl PluginClient {
     /// Sends what `vonalc` prints, and its exit code
     pub fn reply(mut self, output: PluginOutput) {
         self.send(&PluginReply::Output(output));
+    }
+
+    /// Answers `vonalc __complete`
+    pub fn completions(mut self, candidates: Vec<(String, String)>) {
+        self.send(&PluginReply::Completions(candidates));
     }
 
     /// `vonalc` sends the command again with stdin
@@ -97,6 +102,9 @@ pub struct CommandContext<'a> {
     #[allow(dead_code)]
     pub query: &'a mut String,
     show_window: bool,
+    /// Where the `vonalc` of the command runs, and its environment
+    pub cwd: Option<String>,
+    pub env: Env,
 }
 
 impl<'a> CommandContext<'a> {
@@ -104,6 +112,8 @@ impl<'a> CommandContext<'a> {
         Self {
             query,
             show_window: false,
+            cwd: None,
+            env: Env::default(),
         }
     }
 
