@@ -242,8 +242,9 @@ impl Math {
             .include_x(x1)
             .include_y(y0)
             .include_y(y1);
-        // round circles, when there are only implicit equations
-        let keep_aspect = kinds.iter().all(|kind| *kind == EquationKind::Implicit);
+        // round circles: the same scale on both axes when there is an implicit
+        // equation, also next to functions like y == sin(x)
+        let keep_aspect = keeps_aspect(&kinds);
         if keep_aspect {
             plot = plot.data_aspect(1.0);
         }
@@ -671,6 +672,12 @@ fn shorten_line(text: &str) -> String {
     }
 }
 
+/// Whether the graph needs the same scale on both axes, so that circles are
+/// round. Only functions, like y == 3**x, would be flattened by it.
+fn keeps_aspect(kinds: &[EquationKind]) -> bool {
+    kinds.iter().any(|kind| *kind == EquationKind::Implicit)
+}
+
 /// LaTeX and Unicode of an expression, None if formula.py can't write it
 fn formulas_of(text: &str) -> Option<Formulas> {
     let output = run_python(&[
@@ -863,6 +870,15 @@ fn run_python(args: &[String]) -> CommandResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn circles_are_round_next_to_functions() {
+        use EquationKind::*;
+        assert!(keeps_aspect(&[Implicit]));
+        assert!(keeps_aspect(&[YOfX, YOfX, Implicit]));
+        assert!(!keeps_aspect(&[YOfX]));
+        assert!(!keeps_aspect(&[YOfX, XOfY]));
+    }
 
     #[test]
     fn a_function_after_a_letter_is_spaced() {
