@@ -2189,6 +2189,7 @@ version = "1.0.109"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb0652c533506ad7a2e353cce269330d6afd8bdfb6d75e0ace5b35aacbd7b9e9"
 dependencies = [
+ "indexmap",
  "itoa",
  "ryu",
  "serde",
@@ -2665,6 +2666,7 @@ dependencies = [
  "raw-window-handle",
  "regex",
  "serde",
+ "serde_json",
  "tokio",
  "toml",
  "wasmtime",

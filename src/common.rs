@@ -25,7 +25,19 @@ pub enum Command {
     Toggle,
     SetQuery { query: String },
     Restart,
+    /// `vonalc <name> [args…]`: a command of a plugin.
+    /// The client waits for a `PluginReply` on the same connection.
+    Plugin {
+        name: String,
+        args: Vec<String>,
+        /// Only sent when the plugin asked for it with `PluginReply::NeedsStdin`
+        stdin: Option<String>,
+    },
 }
+
+/// The commands of vonal itself. Any other first argument of `vonalc` is a plugin's command.
+#[allow(dead_code)]
+pub const BUILT_IN_COMMANDS: [&str; 5] = ["show", "hide", "toggle", "set_query", "restart"];
 
 fn parse_command(
     command: &str,
@@ -71,5 +83,59 @@ impl<'a> FromIterator<&'a str> for CommandParseResult {
         let commands: Result<Vec<Command>, CommandParseError> = commands.into_iter().collect();
         let commands = commands.map(Commands);
         CommandParseResult(commands)
+    }
+}
+
+/// Exit code of a plugin command that was cancelled, e.g. nobody answered it
+pub const EXIT_CANCELLED: u8 = 1;
+/// Exit code of a plugin command that failed, e.g. the daemon isn't running
+pub const EXIT_ERROR: u8 = 2;
+
+/// The answer to `Command::Plugin`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum PluginReply {
+    /// What `vonalc` prints, and its exit code
+    Output(PluginOutput),
+    /// The plugin needs stdin: the client sends the command again with it
+    NeedsStdin,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: u8,
+}
+
+#[allow(dead_code)]
+impl PluginOutput {
+    pub fn exit(exit_code: u8) -> Self {
+        Self {
+            exit_code,
+            ..Default::default()
+        }
+    }
+
+    pub fn stdout(stdout: String) -> Self {
+        Self {
+            stdout,
+            ..Default::default()
+        }
+    }
+
+    pub fn cancelled() -> Self {
+        Self::exit(EXIT_CANCELLED)
+    }
+
+    /// The message is printed to stderr
+    pub fn error(message: impl Into<String>) -> Self {
+        let mut stderr = message.into();
+        if !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        Self {
+            stderr,
+            ..Self::exit(EXIT_ERROR)
+        }
     }
 }

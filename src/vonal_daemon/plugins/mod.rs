@@ -3,15 +3,21 @@ use std::{collections::HashMap, error::Error};
 use egui::{Context, Ui};
 
 use crate::{
+    common::PluginOutput,
     config::{ConfigBuilder, ConfigError},
     theme::list::ListState,
     GlutinWindowContext,
 };
 
+mod command;
+pub use command::{CommandContext, PluginClient};
+
 #[cfg(feature = "launcher_plugin")]
 mod launcher;
 #[cfg(feature = "math_plugin")]
 mod math;
+#[cfg(feature = "menu_plugin")]
+mod menu;
 #[cfg(feature = "pass_plugin")]
 mod pass;
 #[cfg(feature = "plugin_host")]
@@ -113,53 +119,83 @@ pub trait Plugin {
     }
     fn search(&mut self, ui: &mut Ui, ctx: &mut PluginContext<'_>);
     fn before_search(&mut self, _ctx: &mut PluginContext<'_>) {}
-    /// While it's true, only this plugin runs, also with an empty query
+
+    /// The plugin gets `vonalc <name> [args…]`
+    fn command_name(&self) -> Option<&str> {
+        None
+    }
+    /// `vonalc` waits until the client is answered, or dropped (cancelled).
+    /// `stdin` is `None` until the plugin asks for it with `PluginClient::ask_for_stdin`.
+    fn run_command(
+        &mut self,
+        _args: Vec<String>,
+        _stdin: Option<String>,
+        client: PluginClient,
+        _ctx: &mut CommandContext<'_>,
+    ) {
+        client.reply(PluginOutput::error("vonal: this plugin has no command"));
+    }
+    /// While it's true, only this plugin runs, e.g. while it waits for the user
     fn is_modal(&self) -> bool {
         false
     }
+    /// The window was hidden, e.g. by Escape
+    fn window_hidden(&mut self, _ctx: &mut CommandContext<'_>) {}
 }
 
-/// The plugins vonal is compiled with, in the default order
-const COMPILED_PLUGINS: &[&str] = &[
-    #[cfg(feature = "math_plugin")]
-    "math_plugin",
-    #[cfg(feature = "pass_plugin")]
-    "pass_plugin",
-    #[cfg(feature = "launcher_plugin")]
-    "launcher_plugin",
-];
+type NewPlugin = fn() -> Box<dyn Plugin>;
 
-/// The plugin named `name` in `plugins` of the config
-fn new_plugin(name: &str) -> Result<Box<dyn Plugin>, ConfigError> {
-    Ok(match name {
+/// Every plugin vonal is compiled with, in the default order
+fn compiled_plugins() -> Vec<(&'static str, NewPlugin)> {
+    vec![
+        #[cfg(feature = "menu_plugin")]
+        ("menu_plugin", || -> Box<dyn Plugin> { Box::new(menu::Menu::new()) }),
         #[cfg(feature = "math_plugin")]
-        "math_plugin" => Box::new(math::Math::new()),
+        ("math_plugin", || -> Box<dyn Plugin> { Box::new(math::Math::new()) }),
         #[cfg(feature = "pass_plugin")]
-        "pass_plugin" => Box::new(pass::Pass::new()),
+        ("pass_plugin", || -> Box<dyn Plugin> { Box::new(pass::Pass::new()) }),
         #[cfg(feature = "launcher_plugin")]
-        "launcher_plugin" => Box::new(launcher::Launcher::new()),
-        // a WebAssembly plugin in a config directory
-        #[cfg(feature = "plugin_host")]
-        name if plugin_host::exists(name) => Box::new(plugin_host::WasmPlugin::new(name)),
-        name => {
-            let message = format!(
-                "The plugin \"{name}\" in plugins is unknown. vonal is compiled with: {}.",
-                COMPILED_PLUGINS.join(", ")
-            );
-            #[cfg(feature = "plugin_host")]
-            let message = format!("{message} {}", plugin_host::describe_available());
-            return Err(ConfigError::BadEntryError {
-                name: "plugins",
-                message: Some(message),
-            });
-        }
-    })
+        ("launcher_plugin", || -> Box<dyn Plugin> { Box::new(launcher::Launcher::new()) }),
+    ]
+}
+
+/// The plugin named `name` in `plugins` of the config, `None` if there's none
+fn new_plugin(compiled: &[(&'static str, NewPlugin)], name: &str) -> Option<Box<dyn Plugin>> {
+    if let Some((_, new)) = compiled.iter().find(|(compiled, _)| *compiled == name) {
+        return Some(new());
+    }
+    // a WebAssembly plugin in a config directory
+    #[cfg(feature = "plugin_host")]
+    if plugin_host::exists(name) {
+        return Some(Box::new(plugin_host::WasmPlugin::new(name)));
+    }
+    None
+}
+
+fn unknown_plugin(name: &str, compiled: &[(&'static str, NewPlugin)]) -> ConfigError {
+    let names: Vec<&str> = compiled.iter().map(|(name, _)| *name).collect();
+    let message = format!(
+        "The plugin \"{name}\" in plugins is unknown. vonal is compiled with: {}.",
+        names.join(", ")
+    );
+    #[cfg(feature = "plugin_host")]
+    let message = format!("{message} {}", plugin_host::describe_available());
+    ConfigError::BadEntryError {
+        name: "plugins",
+        message: Some(message),
+    }
 }
 
 #[derive(Default)]
 pub struct PluginManager {
     plugins: Vec<Box<dyn Plugin>>,
-    config_plugins: Vec<String>,
+    /// Plugins with a command which aren't in the `plugins` of the config,
+    /// e.g. it was written before they existed. They only get their commands.
+    command_plugins: Vec<Box<dyn Plugin>>,
+    /// the names of `command_plugins`
+    command_plugin_names: Vec<String>,
+    /// `None` until it's configured
+    config_plugins: Option<Vec<String>>,
     /// the nth plugin returned PluginFlowControl::break during search
     flow_broke_at: usize,
     /// a plugin was modal in the last frame
@@ -171,50 +207,94 @@ impl PluginManager {
     }
 
     pub fn configure(&mut self, mut builder: ConfigBuilder) -> Result<ConfigBuilder, ConfigError> {
+        let compiled = compiled_plugins();
         let plugins = builder.get_or_create(
             "plugins",
-            COMPILED_PLUGINS
+            compiled
                 .iter()
-                .map(|name| name.to_string())
+                .map(|(name, _)| name.to_string())
                 .collect::<Vec<_>>(),
         )?;
 
-        if self.config_plugins != plugins {
-            // the new ones first: with an unknown one, nothing changes
-            let mut new: HashMap<&str, Box<dyn Plugin>> = HashMap::new();
-            for name in &plugins {
-                if !self.config_plugins.contains(name) && !new.contains_key(name.as_str()) {
-                    new.insert(name, new_plugin(name)?);
-                }
-            }
-            // the plugins which stay are kept as they are, e.g. a WebAssembly
-            // plugin isn't loaded again and keeps its state
-            let mut old: HashMap<String, Box<dyn Plugin>> = self
+        if self.config_plugins.as_ref() != Some(&plugins) {
+            // the new ones first: with an unknown one, nothing changes, the
+            // running plugins keep running, with their state, until it's fixed
+            let mut running: Vec<&String> = self
                 .config_plugins
-                .drain(..)
-                .zip(self.plugins.drain(..))
+                .iter()
+                .flatten()
+                .chain(&self.command_plugin_names)
                 .collect();
-            for name in &plugins {
-                let plugin = match old.remove(name).or_else(|| new.remove(name.as_str())) {
+            let mut new: HashMap<usize, Box<dyn Plugin>> = HashMap::new();
+            for (i, name) in plugins.iter().enumerate() {
+                if let Some(at) = running.iter().position(|running| *running == name) {
+                    running.swap_remove(at);
+                    continue;
+                }
+                match new_plugin(&compiled, name) {
+                    Some(plugin) => new.insert(i, plugin),
+                    None => return Err(unknown_plugin(name, &compiled)),
+                };
+            }
+
+            // the plugins which stay are kept as they are, e.g. an open menu
+            // isn't cancelled and its typed text doesn't go to the others, and
+            // a WebAssembly plugin isn't loaded again
+            let mut old: Vec<(String, Box<dyn Plugin>)> = Vec::new();
+            let old_names = self.config_plugins.take().unwrap_or_default();
+            old.extend(old_names.into_iter().zip(self.plugins.drain(..)));
+            old.extend(
+                self.command_plugin_names
+                    .drain(..)
+                    .zip(self.command_plugins.drain(..)),
+            );
+            let mut take_old = |name: &str| {
+                let at = old.iter().position(|(old, _)| old == name)?;
+                Some(old.swap_remove(at).1)
+            };
+
+            for (i, name) in plugins.iter().enumerate() {
+                let plugin = match new.remove(&i) {
                     Some(plugin) => plugin,
-                    // it's twice in the list
-                    None => new_plugin(name)?,
+                    None => take_old(name).expect("a running plugin, it was found above"),
                 };
                 self.plugins.push(plugin);
             }
-            self.config_plugins = plugins;
+
+            for (name, new) in &compiled {
+                if plugins.iter().any(|plugin| plugin == name) {
+                    continue;
+                }
+                let plugin = take_old(name).unwrap_or_else(*new);
+                if plugin.command_name().is_some() {
+                    self.command_plugins.push(plugin);
+                    self.command_plugin_names.push(name.to_string());
+                }
+            }
+            self.config_plugins = Some(plugins);
         }
 
-        for i in &mut self.plugins {
+        for i in self.all_plugins() {
             builder = i.configure(builder)?
         }
 
         Ok(builder)
     }
 
-    /// The plugin which runs alone now
+    /// A plugin runs alone now, e.g. an open menu
+    pub fn is_modal(&self) -> bool {
+        self.plugins
+            .iter()
+            .chain(self.command_plugins.iter())
+            .any(|plugin| plugin.is_modal())
+    }
+
+    fn all_plugins(&mut self) -> impl Iterator<Item = &mut Box<dyn Plugin>> {
+        self.plugins.iter_mut().chain(self.command_plugins.iter_mut())
+    }
+
     fn modal_plugin(&mut self) -> Option<&mut Box<dyn Plugin>> {
-        self.plugins.iter_mut().find(|plugin| plugin.is_modal())
+        self.all_plugins().find(|plugin| plugin.is_modal())
     }
 
     /// The list of a modal plugin isn't left behind for the others, and the other way around
@@ -223,6 +303,45 @@ impl PluginManager {
         if is_modal != self.was_modal {
             self.was_modal = is_modal;
             ListState::clear(egui_ctx);
+        }
+    }
+
+    /// Runs `vonalc <name> [args…]`
+    pub fn run_command(
+        &mut self,
+        name: &str,
+        args: Vec<String>,
+        stdin: Option<String>,
+        client: PluginClient,
+        ctx: &mut CommandContext<'_>,
+    ) {
+        // vonal's own plugins first: a WebAssembly plugin can't take their commands
+        let compiled: Vec<&str> = compiled_plugins().iter().map(|(name, _)| *name).collect();
+        let listed = self.config_plugins.iter().flatten();
+        let names = self.plugins.iter().zip(listed).map(|(_, name)| name);
+        let is_compiled: Vec<bool> = names
+            .chain(&self.command_plugin_names)
+            .map(|name| compiled.contains(&name.as_str()))
+            .collect();
+        let mut plugins: Vec<(bool, &mut Box<dyn Plugin>)> = self
+            .all_plugins()
+            .enumerate()
+            .map(|(i, plugin)| (is_compiled.get(i).copied().unwrap_or(true), plugin))
+            .filter(|(_, plugin)| plugin.command_name() == Some(name))
+            .collect();
+        plugins.sort_by_key(|(is_compiled, _)| !is_compiled);
+        match plugins.into_iter().next().map(|(_, plugin)| plugin) {
+            Some(plugin) => plugin.run_command(args, stdin, client, ctx),
+            None => client.reply(PluginOutput::error(format!(
+                "vonalc: unknown command \"{name}\". It's not a command of vonal, \
+                 nor of a plugin in plugins of the config or vonal is compiled with."
+            ))),
+        }
+    }
+
+    pub fn window_hidden(&mut self, ctx: &mut CommandContext<'_>) {
+        for plugin in self.all_plugins() {
+            plugin.window_hidden(ctx);
         }
     }
 
@@ -266,6 +385,8 @@ impl PluginManager {
         self.update_modal(ctx.egui_ctx);
         if let Some(plugin) = self.modal_plugin() {
             plugin.before_search(ctx);
+            ctx.break_flow();
+            self.update_modal(ctx.egui_ctx);
         } else {
             for plugin in &mut self.plugins {
                 plugin.before_search(ctx);
@@ -297,4 +418,155 @@ pub struct Preparation {
 }
 pub struct PostOperation {
     pub error: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{io::Read, os::unix::net::UnixStream};
+
+    use super::*;
+    use crate::common::{PluginReply, EXIT_ERROR};
+
+    /// Answers `vonalc echo [args…]` with the arguments
+    struct Echo;
+    impl Plugin for Echo {
+        fn search(&mut self, _ui: &mut Ui, _ctx: &mut PluginContext<'_>) {}
+        fn command_name(&self) -> Option<&str> {
+            Some("echo")
+        }
+        fn run_command(
+            &mut self,
+            args: Vec<String>,
+            _stdin: Option<String>,
+            client: PluginClient,
+            ctx: &mut CommandContext<'_>,
+        ) {
+            *ctx.query = "echoed".into();
+            ctx.show_window();
+            client.reply(PluginOutput::stdout(args.join(" ")));
+        }
+    }
+
+    /// Runs the command, and returns the reply and whether the window was asked for
+    fn run(manager: &mut PluginManager, name: &str, args: &[&str]) -> (PluginReply, bool) {
+        let (mut stream, daemon) = UnixStream::pair().unwrap();
+        let mut query = String::new();
+        let mut ctx = CommandContext::new(&mut query);
+        let args = args.iter().map(|arg| arg.to_string()).collect();
+        manager.run_command(name, args, None, PluginClient::new(daemon), &mut ctx);
+        let wants_window = ctx.wants_window();
+        let mut buffer = Vec::new();
+        stream.read_to_end(&mut buffer).unwrap();
+        (bincode::deserialize(&buffer).unwrap(), wants_window)
+    }
+
+    #[test]
+    fn routes_commands_by_name() {
+        let mut manager = PluginManager::new();
+        manager.plugins.push(Box::new(Echo));
+        let (reply, wants_window) = run(&mut manager, "echo", &["a", "b"]);
+        assert_eq!(reply, PluginReply::Output(PluginOutput::stdout("a b".into())));
+        assert!(wants_window);
+    }
+
+    #[test]
+    fn unknown_command() {
+        let mut manager = PluginManager::new();
+        manager.plugins.push(Box::new(Echo));
+        let (reply, wants_window) = run(&mut manager, "nope", &[]);
+        let PluginReply::Output(output) = reply else {
+            panic!("expected an output");
+        };
+        assert_eq!(output.exit_code, EXIT_ERROR);
+        assert!(output.stderr.contains("\"nope\""));
+        assert!(!wants_window);
+    }
+
+    #[cfg(feature = "menu_plugin")]
+    #[test]
+    fn commands_work_without_the_plugin_in_the_config() {
+        // a config written before the menu existed
+        let mut builder = ConfigBuilder::default();
+        builder.set("plugins", Vec::<String>::new());
+        let mut manager = PluginManager::new();
+        manager.configure(builder).unwrap();
+        assert!(manager.plugins.is_empty());
+
+        let (reply, _) = run(&mut manager, "menu", &["--help"]);
+        let PluginReply::Output(output) = reply else {
+            panic!("expected an output");
+        };
+        assert_eq!(output.exit_code, 0);
+        assert!(output.stdout.starts_with("Usage: vonalc menu"));
+        // the items are asked from the client
+        assert_eq!(run(&mut manager, "menu", &[]).0, PluginReply::NeedsStdin);
+    }
+
+    #[cfg(feature = "menu_plugin")]
+    #[test]
+    fn an_open_menu_stays_when_the_plugins_change() {
+        let configure = |manager: &mut PluginManager, plugins: &[&str]| {
+            let mut builder = ConfigBuilder::default();
+            let plugins: Vec<String> = plugins.iter().map(|p| p.to_string()).collect();
+            builder.set("plugins", plugins);
+            manager.configure(builder).unwrap();
+        };
+        let mut manager = PluginManager::new();
+        configure(&mut manager, &[]);
+        let (stream, daemon) = UnixStream::pair().unwrap();
+        let mut query = String::new();
+        let mut ctx = CommandContext::new(&mut query);
+        let args = vec!["--".to_string(), "a".to_string(), "b".to_string()];
+        manager.run_command("menu", args, None, PluginClient::new(daemon), &mut ctx);
+        assert!(manager.is_modal());
+
+        // listed now, then not again: the same menu all along
+        configure(&mut manager, &["menu_plugin"]);
+        assert!(manager.is_modal());
+        configure(&mut manager, &[]);
+        assert!(manager.is_modal());
+        // and the script still waits for its answer
+        stream.set_nonblocking(true).unwrap();
+        let mut buffer = [0; 1];
+        let error = (&stream).read(&mut buffer).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[cfg(feature = "menu_plugin")]
+    #[test]
+    fn an_unknown_plugin_changes_nothing() {
+        let configure = |manager: &mut PluginManager, plugins: &[&str]| {
+            let mut builder = ConfigBuilder::default();
+            let plugins: Vec<String> = plugins.iter().map(|p| p.to_string()).collect();
+            builder.set("plugins", plugins);
+            manager.configure(builder).map(|_| ())
+        };
+        let mut manager = PluginManager::new();
+        configure(&mut manager, &["menu_plugin", "menu_plugin"]).unwrap();
+        assert_eq!(manager.plugins.len(), 2);
+        let (_stream, daemon) = UnixStream::pair().unwrap();
+        let mut query = String::new();
+        let mut ctx = CommandContext::new(&mut query);
+        let args = vec!["--".to_string(), "a".to_string()];
+        manager.run_command("menu", args, None, PluginClient::new(daemon), &mut ctx);
+        assert!(manager.is_modal());
+
+        let Err(ConfigError::BadEntryError { message: Some(message), .. }) =
+            configure(&mut manager, &["no_such_plugin", "menu_plugin"])
+        else {
+            panic!("expected an error about the unknown plugin");
+        };
+        assert!(message.contains("\"no_such_plugin\""), "{message}");
+        // the menu is still open, and the list is the old one
+        assert!(manager.is_modal());
+        assert_eq!(manager.plugins.len(), 2);
+        assert_eq!(
+            manager.config_plugins,
+            Some(vec!["menu_plugin".to_string(), "menu_plugin".to_string()])
+        );
+        // fixed: the open menu is kept
+        configure(&mut manager, &["menu_plugin"]).unwrap();
+        assert!(manager.is_modal());
+        assert_eq!(manager.plugins.len(), 1);
+    }
 }

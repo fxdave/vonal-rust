@@ -9,7 +9,7 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 
 use crate::{
     config::{ConfigBuilder, ConfigError, Dimension},
-    plugins::{PluginContext, PluginManager, Preparation},
+    plugins::{CommandContext, PluginClient, PluginContext, PluginManager, Preparation},
     theme::list::ListState,
     windowing::MonitorError,
     GlutinWindowContext,
@@ -44,6 +44,7 @@ pub struct App {
     prompt_icon: RetainedImage,
     plugin_manager: PluginManager,
     error: Option<String>,
+    window_visible: bool,
 }
 
 impl App {
@@ -59,6 +60,7 @@ impl App {
             plugin_manager: PluginManager::new(),
             error: None,
             reset_search_input_cursor: false,
+            window_visible: false,
         }
     }
 }
@@ -153,7 +155,12 @@ impl App {
 
             if let Some(error) = monitor_error.as_ref() {
                 self.render_error_screen(ui, error);
-            } else if let Some(error) = self.error.as_ref() {
+            } else if let Some(error) = self
+                .error
+                .as_ref()
+                // a plugin waiting for the user, e.g. a menu, can still be answered
+                .filter(|_| !self.plugin_manager.is_modal())
+            {
                 self.render_error_screen(ui, error);
             } else {
                 self.render_search_screen(ctx, ui, gl_window, &preparation);
@@ -201,6 +208,27 @@ impl App {
                 });
             }
         });
+    }
+
+    /// Runs `vonalc <name> [args…]`, returns whether the plugin wants the window to be shown
+    pub fn run_plugin_command(
+        &mut self,
+        name: &str,
+        args: Vec<String>,
+        stdin: Option<String>,
+        client: PluginClient,
+    ) -> bool {
+        let mut ctx = CommandContext::new(&mut self.query);
+        self.plugin_manager.run_command(name, args, stdin, client, &mut ctx);
+        ctx.wants_window()
+    }
+
+    /// Tells the plugins when the window was hidden
+    pub fn set_window_visible(&mut self, visible: bool) {
+        if self.window_visible && !visible {
+            self.plugin_manager.window_hidden(&mut CommandContext::new(&mut self.query));
+        }
+        self.window_visible = visible;
     }
 
     pub fn set_error(&mut self, error: Option<String>) {

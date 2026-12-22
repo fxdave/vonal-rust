@@ -105,7 +105,16 @@ fn start_socket(tx: &mpsc::Sender<UserEvent>) -> Result<(), Box<dyn Error>> {
         }
 
         match bincode::deserialize(&buffer) {
-            Ok(commands) => tx.send(UserEvent::CliCommands(commands))?,
+            Ok(commands) => {
+                let commands: Commands = commands;
+                // a plugin answers its command on the same connection
+                let wants_answer = commands
+                    .0
+                    .iter()
+                    .any(|command| matches!(command, Command::Plugin { .. }));
+                let client = wants_answer.then_some(stream);
+                tx.send(UserEvent::CliCommands(commands, client))?
+            }
             Err(error) => {
                 eprintln!("Failed to decode a command ({} bytes): {error}", buffer.len());
             }
@@ -129,6 +138,7 @@ fn start_gui(mut app: app::App, rx: mpsc::Receiver<UserEvent>) {
     let (mut gl_window, gl) = windowing::create_display(&event_loop);
     let gl = std::sync::Arc::new(gl);
     let mut egui_glow = egui_glow::EguiGlow::new(&event_loop, gl.clone(), None);
+    egui_glow.egui_ctx.set_fonts(theme::fonts());
 
     // Background work, like a plugin's command, asks egui for a repaint when it's done.
     // That has to wake the event loop, otherwise the result only shows on the next input.
@@ -212,8 +222,8 @@ fn handle_platform_event(
         Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
             gl_window.window().request_redraw();
         }
-        Event::UserEvent(UserEvent::CliCommands(commands)) => {
-            parse_cli(commands.0, event_loop, gl_window, app);
+        Event::UserEvent(UserEvent::CliCommands(commands, client)) => {
+            parse_cli(commands.0, client, event_loop, gl_window, app);
         }
         Event::UserEvent(UserEvent::Repaint) => {
             if gl_window.can_draw() {
@@ -240,6 +250,9 @@ fn handle_platform_event(
         },
         _ => {}
     }
+
+    // e.g. Escape, `vonalc hide`, toggle or closing the window
+    app.set_window_visible(gl_window.should_be_visible());
 }
 
 fn describe_config_error(error: ConfigError) -> String {
@@ -258,21 +271,34 @@ fn describe_config_error(error: ConfigError) -> String {
 
 fn parse_cli(
     commands: Vec<Command>,
+    mut client: Option<UnixStream>,
     event_loop: &EventLoopWindowTarget<UserEvent>,
     gl_window: &mut GlutinWindowContext,
     app: &mut app::App,
 ) {
-    for command in &commands {
+    for command in commands {
         match command {
             Command::Show => bring_window(event_loop, gl_window),
             Command::Hide => hide_window(gl_window),
             Command::Toggle => toggle_window(event_loop, gl_window),
             Command::SetQuery { query } => {
-                app.query = query.into();
+                app.query = query;
                 app.reset_search_input_cursor = true;
                 gl_window.window().request_redraw();
             }
             Command::Restart => restart(),
+            Command::Plugin { name, args, stdin } => {
+                let Some(client) = client.take() else {
+                    continue;
+                };
+                let client = plugins::PluginClient::new(client);
+                if app.run_plugin_command(&name, args, stdin, client) {
+                    // where the user is, like `show`, also from another workspace
+                    bring_window(event_loop, gl_window);
+                    gl_window.window().focus_window();
+                }
+                gl_window.window().request_redraw();
+            }
         }
     }
 }
@@ -376,6 +402,9 @@ fn redraw(
     // draw things behind egui here
     egui_glow.paint(gl_window.window());
     // draw things on top of egui here
+
+    // a plugin asked for an image, like of a graph
+    utils::screenshot::handle_request(&gl, &egui_glow.egui_ctx);
     if let Err(error) = gl_window.swap_buffers() {
         eprintln!("Failed to present a frame: {error}");
     }
@@ -398,6 +427,7 @@ enum UserEvent {
     Quit,
     /// egui asked for a repaint from outside a frame
     Repaint,
-    CliCommands(Commands),
+    /// The client waits for an answer, if it sent a plugin's command
+    CliCommands(Commands, Option<UnixStream>),
     ConfigEvent(ConfigEvent),
 }
