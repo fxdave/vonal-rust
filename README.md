@@ -22,10 +22,10 @@ Build from source (Rust is required):
 
 ### 2. Usage
 
-- Start the daemon: `./target/release/vonal`
-- Show the window: `./target/release/vonalc toggle`
+- Start the daemon: `vonal`, e.g. from the autostart of your window manager
+- Show the window: `vonalc toggle`, e.g. bound to a key
 
-<small>(They have to be called from the same directory.)</small>
+They talk over `$XDG_RUNTIME_DIR/vonal.sock` (`/tmp/vonal-$USER.sock` without `XDG_RUNTIME_DIR`), so they can be started from anywhere.
 
 *Optionally*: If you use **bspwm**, an example rule to keep Vonal floating:
 - `bspc rule -a vonal state=floating border=off`
@@ -53,6 +53,7 @@ A fuzzy search for .desktop files and executables in $PATH, supporting sub-actio
 ![Preview](./docs/math-plugin.png)
 
 A python proxy
+  - requires `python` in `$PATH`, and `wl-copy` (Wayland), `xsel` or `xclip` to copy
   - trigger: `=`
   - example commands:
     - `= sin(radians(90))` prints `1.0`
@@ -178,23 +179,28 @@ sandbox.
     is a color picker, and `vonalc color --format rgb teal` converts colors
   - write your own: [docs/plugins.md](./docs/plugins.md)
 
-Warning: On update you have to manually enable new plugins.
 
 # CLI
 
 Synopsis: `vonalc commandA arg1 arg2 commandB arg1 ...`
 
 - `restart`: restarts the vonal daemon
-- `show`: show the window
+- `show`: show the window where the user is: on the focused monitor, also when it's open on another monitor or workspace
 - `hide`: hide the window
-- `toggle`: show/hide the window
+- `toggle`: hide the window if it's open on the focused monitor, otherwise `show` it
 - `set_query "something"`: writes the word "something" to the searchbar.
 - `<plugin command> [ARG ...]`: a command of a plugin, e.g. `menu`, see [menu_plugin](#menu_plugin), or of a WebAssembly plugin, see [plugin_host](#plugin_host). It takes every argument after it, so it can only be the first command.
 
 # Configuration
 
 The configuration file is created on the fly to `~/.config/vonal/config.toml`.
-You can see every existing config options, there.
+You can see every existing config options, there. Changes are applied when the file is saved, no restart is needed.
+
+`plugins` lists the plugins to run, in order: the first one that takes a query stops the ones after it.
+The default is `["menu_plugin", "math_plugin", "pass_plugin", "launcher_plugin"]`. WebAssembly plugins are added by their name, see [plugin_host](#plugin_host).
+
+Warning: On update you have to manually enable new plugins, by adding them to `plugins`.
+Plugins with a `vonalc` command (like `menu`) get their commands even when they are not listed.
 
 # Contribution
 
@@ -207,28 +213,28 @@ In any language with the [plugin_host](./docs/plugins.md), or in Rust as below.
 
 The GUI is done with [egui](https://github.com/emilk/egui), which is tailored for quick progress.
 
-An example plugin:
+An example plugin, in `src/vonal_daemon/plugins/say_hi.rs`:
 
 ```rust
+use egui::Ui;
 
-struct SayHiPlugin {}
+use super::{Plugin, PluginContext};
 
-impl Plugin for SayHiPlugin {
-    fn search(
-        &mut self,
-        query: &mut String,
-        ui: &mut Ui,
-        _window: &GlutinWindowContext,
-    ) -> PluginFlowControl {
-      if query.starts_with("hello") {
-        ui.label("Hi!");
+pub struct SayHi;
 
-        return PluginFlowControl::Break
-      }
-
-
-      PluginFlowControl::Continue
+impl Plugin for SayHi {
+    fn search(&mut self, ui: &mut Ui, ctx: &mut PluginContext<'_>) {
+        if ctx.query.starts_with("hello") {
+            ui.label("Hi!");
+            // the plugins after this one don't run
+            ctx.break_flow();
+        }
     }
 }
-
 ```
+
+Then register it in `compiled_plugins()` in `src/vonal_daemon/plugins/mod.rs`, behind a cargo feature like the others,
+and add its name to `plugins` in the config. The `Plugin` trait there also has `configure` for config options,
+`command_name` and `run_command` for a `vonalc` command, and `is_modal` to run alone, like the menu.
+Rows that can be picked with the keyboard are made with `List` and `ListUi::row`, and the shared
+controls, icons and section titles are in `theme/list`.
