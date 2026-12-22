@@ -126,6 +126,8 @@ fn builds_its_ui() {
     let (built, query) = search(&mut plugin, "x");
     assert_eq!(built.unwrap().keyboard_rows, 1);
     assert_eq!(query, "hi");
+    // no command: it only exports the plugin interface
+    assert_eq!(plugin.command_name(), None);
     // its data directory and its capabilities' section are made
     assert!(plugin.data_home.join("hello").is_dir());
 }
@@ -246,4 +248,13 @@ fn xdg_dirs_have_defaults() {
     let dirs = plugin_dirs_from(Some("".into()), Some("/home/u".into()), Some("".into()));
     assert_eq!(dirs[0], PathBuf::from("/home/u/.config/vonal/plugins"));
     assert_eq!(dirs[1], PathBuf::from("/etc/xdg/vonal/plugins"));
+}
+
+#[test]
+fn commands_cannot_shadow_vonals() {
+    assert!(is_valid_command("todo"));
+    assert!(!is_valid_command("show"));
+    assert!(!is_valid_command("two words"));
+    assert!(!is_valid_command(""));
+    assert!(!is_valid_command("--help"));
 }

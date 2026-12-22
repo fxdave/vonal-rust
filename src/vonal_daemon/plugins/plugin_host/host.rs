@@ -8,6 +8,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 use super::{
     bindings::vonal::plugin::{
+        client,
         config::{self, Value},
         host::{self, ProcessOutput},
         query, types,
@@ -15,7 +16,7 @@ use super::{
     capabilities::Capabilities,
     process::{self, Process},
 };
-use crate::{config::ConfigBuilder, utils::clipboard};
+use crate::{common::PluginOutput, config::ConfigBuilder, plugins::PluginClient, utils::clipboard};
 
 /// The most memory a plugin can have
 const MEMORY_LIMIT: usize = 512 << 20;
@@ -30,6 +31,7 @@ pub struct Effects {
     pub cursor_to_end: bool,
     pub error: Option<String>,
     pub hide_window: bool,
+    pub show_window: bool,
 }
 
 pub struct HostState {
@@ -46,6 +48,8 @@ pub struct HostState {
     pub query: String,
     pub effects: Effects,
     pub modal: bool,
+    /// The `vonalc` which waits for the plugin
+    pub client: Option<PluginClient>,
     /// The pixels of its images, see ui::MAX_IMAGE_PIXELS
     pub image_pixels: usize,
 }
@@ -63,6 +67,7 @@ impl HostState {
             query: String::new(),
             effects: Effects::default(),
             modal: false,
+            client: None,
             image_pixels: 0,
         }
     }
@@ -146,7 +151,9 @@ impl query::Host for HostState {
 
 impl host::Host for HostState {
     fn copy(&mut self, text: String) -> wasmtime::Result<()> {
-        clipboard::copy_to_clipboard(&text);
+        // in the background: the copying program takes a while to start,
+        // which isn't the plugin's time for its frame
+        std::thread::spawn(move || clipboard::copy_to_clipboard(&text));
         Ok(())
     }
 
@@ -163,6 +170,11 @@ impl host::Host for HostState {
 
     fn hide_window(&mut self) -> wasmtime::Result<()> {
         self.effects.hide_window = true;
+        Ok(())
+    }
+
+    fn show_window(&mut self) -> wasmtime::Result<()> {
+        self.effects.show_window = true;
         Ok(())
     }
 
@@ -225,6 +237,30 @@ impl host::HostProcess for HostState {
     fn drop(&mut self, process: Resource<Process>) -> wasmtime::Result<()> {
         // stopped by its Drop
         self.table.delete(process)?;
+        Ok(())
+    }
+}
+
+impl client::Host for HostState {
+    fn waiting(&mut self) -> wasmtime::Result<bool> {
+        Ok(self.client.as_ref().is_some_and(|client| !client.is_gone()))
+    }
+
+    fn reply(&mut self, output: client::Output) -> wasmtime::Result<()> {
+        if let Some(client) = self.client.take() {
+            client.reply(PluginOutput {
+                stdout: output.stdout,
+                stderr: output.stderr,
+                exit_code: output.exit_code,
+            });
+        }
+        Ok(())
+    }
+
+    fn ask_for_stdin(&mut self) -> wasmtime::Result<()> {
+        if let Some(client) = self.client.take() {
+            client.ask_for_stdin();
+        }
         Ok(())
     }
 }

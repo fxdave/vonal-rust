@@ -13,8 +13,11 @@ use std::{
 use egui::{Color32, RichText, Ui};
 use wasmtime::{component::Component, Store, Trap};
 
-use super::{Plugin, PluginContext};
-use crate::config::{ConfigBuilder, ConfigError};
+use super::{CommandContext, Plugin, PluginClient, PluginContext};
+use crate::{
+    common::{PluginOutput, BUILT_IN_COMMANDS},
+    config::{ConfigBuilder, ConfigError},
+};
 
 mod capabilities;
 mod engine;
@@ -31,7 +34,7 @@ use ui::Frame;
 pub(crate) mod bindings {
     wasmtime::component::bindgen!({
         path: "wit",
-        world: "vonal-plugin",
+        world: "vonal-command-plugin",
         imports: { default: trappable },
         additional_derives: [PartialEq],
         with: {
@@ -40,12 +43,13 @@ pub(crate) mod bindings {
         },
     });
 }
-use bindings::exports::vonal::plugin::plugin;
+use bindings::exports::vonal::plugin::{command, plugin};
 
 /// How long a call can take before the plugin is stopped
 const LOAD_LIMIT: Duration = Duration::from_secs(10);
 const CONFIGURE_LIMIT: Duration = Duration::from_secs(5);
 const FRAME_LIMIT: Duration = Duration::from_millis(250);
+const COMMAND_LIMIT: Duration = Duration::from_secs(1);
 
 /// The interface every plugin exports
 const PLUGIN_INTERFACE: &str = "vonal:plugin/plugin@0.1.0";
@@ -194,6 +198,7 @@ impl Source {
 struct Instance {
     store: Store<HostState>,
     plugin: plugin::Guest,
+    command: Option<command::Guest>,
     stderr: GuestOutput,
 }
 
@@ -224,6 +229,7 @@ pub struct WasmPlugin {
     state: State,
     look: Look,
     move_cursor_to_end: bool,
+    command_name: Option<String>,
 }
 
 impl WasmPlugin {
@@ -241,6 +247,7 @@ impl WasmPlugin {
             state: State::Unloaded,
             look: Look::default(),
             move_cursor_to_end: false,
+            command_name: None,
         }
     }
 
@@ -264,6 +271,7 @@ impl WasmPlugin {
                 "it doesn't export {PLUGIN_INTERFACE}. Is it built for a world of vonal's wit/vonal.wit?"
             )
         })?;
+        let command_indices = command::GuestIndices::new(&pre).ok();
 
         let stdout = GuestOutput::new(&self.name, false);
         let stderr = GuestOutput::new(&self.name, true);
@@ -285,9 +293,14 @@ impl WasmPlugin {
             pre.instantiate(&mut store).map_err(failed)?
         };
         let plugin = plugin_indices.load(&mut store, &instance).map_err(failed)?;
+        let command = command_indices
+            .map(|indices| indices.load(&mut store, &instance))
+            .transpose()
+            .map_err(failed)?;
         Ok(Box::new(Instance {
             store,
             plugin,
+            command,
             stderr,
         }))
     }
@@ -326,7 +339,14 @@ impl WasmPlugin {
     /// Stops the plugin, it's loaded again when the config is saved
     fn fail(&mut self, message: String) {
         eprintln!("Plugin {} stopped: {message}", self.name);
+        if let Some(client) = self.data().and_then(|data| data.client.take()) {
+            client.reply(PluginOutput::error(format!(
+                "vonal: the plugin \"{}\" stopped: {message}",
+                self.name
+            )));
+        }
         self.state = State::Failed(message);
+        self.command_name = None;
     }
 
     /// Loads the plugin, if it isn't running yet, or its file or what it's
@@ -345,12 +365,32 @@ impl WasmPlugin {
             return;
         }
         self.state = State::Unloaded;
+        self.command_name = None;
         match self.load(&source.path, &capabilities) {
             Ok(instance) => self.state = State::Ready(instance),
             Err(message) => self.fail(message),
         }
         self.source = Some(source);
         self.capabilities = Some(capabilities);
+
+        if self.has_command() {
+            let name = self.call(FRAME_LIMIT, |instance| match &instance.command {
+                Some(command) => command.call_name(&mut instance.store),
+                None => Ok(String::new()),
+            });
+            match name {
+                Ok(name) if is_valid_command(&name) => self.command_name = Some(name),
+                Ok(name) => eprintln!(
+                    "Plugin {}: \"{name}\" can't be a command, it's empty, has spaces, or vonal has it",
+                    self.name
+                ),
+                Err(message) => self.fail(message),
+            }
+        }
+    }
+
+    fn has_command(&self) -> bool {
+        matches!(&self.state, State::Ready(instance) if instance.command.is_some())
     }
 
     /// Builds the plugin's part of the window. What it asked for is in its
@@ -376,6 +416,49 @@ impl WasmPlugin {
             (Err(message), _) => Err(message),
         }
     }
+
+    /// Runs `vonalc <command> [args…]`
+    fn command(&mut self, args: Vec<String>, stdin: Option<String>, client: PluginClient, query: &mut String) -> bool {
+        let Some(data) = self.data() else {
+            client.reply(PluginOutput::error("vonal: the plugin isn't running"));
+            return false;
+        };
+        data.query = query.clone();
+        data.effects = Default::default();
+        // the one which still waits is cancelled
+        data.client = Some(client);
+        let result = self.call(COMMAND_LIMIT, |instance| match &instance.command {
+            Some(command) => command.call_run(&mut instance.store, &args, stdin.as_deref()),
+            None => Ok(()),
+        });
+        let show_window = self.apply_command_effects(query);
+        if let Err(message) = result {
+            self.fail(message);
+        }
+        show_window
+    }
+
+    /// Changes the query, gives whether the window is wanted
+    fn apply_command_effects(&mut self, query: &mut String) -> bool {
+        let Some(data) = self.data() else {
+            return false;
+        };
+        let effects = std::mem::take(&mut data.effects);
+        if effects.query_changed {
+            *query = data.query.clone();
+        }
+        // in the next frame, like when it's asked in `search`
+        self.move_cursor_to_end |= effects.cursor_to_end;
+        effects.show_window
+    }
+}
+
+/// A command can't be one of vonal's, `vonalc` would run that
+fn is_valid_command(name: &str) -> bool {
+    !name.is_empty()
+        && !name.chars().any(char::is_whitespace)
+        && !name.starts_with('-')
+        && !BUILT_IN_COMMANDS.contains(&name)
 }
 
 /// Why a call failed, for the user
@@ -501,10 +584,44 @@ impl Plugin for WasmPlugin {
         self.move_cursor_to_end |= effects.cursor_to_end;
     }
 
+    fn command_name(&self) -> Option<&str> {
+        self.command_name.as_deref()
+    }
+
+    fn run_command(
+        &mut self,
+        args: Vec<String>,
+        stdin: Option<String>,
+        client: PluginClient,
+        ctx: &mut CommandContext<'_>,
+    ) {
+        if self.command(args, stdin, client, ctx.query) {
+            ctx.show_window();
+        }
+    }
+
     fn is_modal(&self) -> bool {
         match &self.state {
             State::Ready(instance) => instance.store.data().modal,
             _ => false,
+        }
+    }
+
+    fn window_hidden(&mut self, ctx: &mut CommandContext<'_>) {
+        if !self.has_command() {
+            return;
+        }
+        if let Some(data) = self.data() {
+            data.query = ctx.query.clone();
+            data.effects = Default::default();
+        }
+        let result = self.call(FRAME_LIMIT, |instance| match &instance.command {
+            Some(command) => command.call_window_hidden(&mut instance.store),
+            None => Ok(()),
+        });
+        self.apply_command_effects(ctx.query);
+        if let Err(message) = result {
+            self.fail(message);
         }
     }
 }

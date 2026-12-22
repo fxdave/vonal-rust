@@ -158,8 +158,9 @@ Taken as it starts, it prints `{"area":"Window","delay":"0","show":["Shadow"],"c
 
 Plugins from anyone, in any language which builds a WebAssembly component (Rust, JavaScript or
 TypeScript, Python, Go, ...). The interface is typed, in [wit/vonal.wit](./wit/vonal.wit): plugins
-build their UI with vonal's own rows, buttons and setting controls, a text field, images and a
-canvas to draw on, and they run in a sandbox.
+build their UI with vonal's own rows, icons, section titles, buttons and setting controls, a
+text field, images and a canvas to draw on, they can have a `vonalc` command, and they run in a
+sandbox.
 
   - install: put `<name>.wasm` into `~/.config/vonal/plugins/` (or `$XDG_CONFIG_HOME/vonal/plugins/`,
     or a directory of `$XDG_CONFIG_DIRS`, like `/etc/xdg/vonal/plugins/`)
@@ -169,9 +170,12 @@ canvas to draw on, and they run in a sandbox.
   - its settings are in the section of its name, e.g. `[plot]`
   - it can only reach its own data directory. What else it may do is up to you, in
     `[plugin_host.<name>]`: `spawn` (programs it may run), `network`, `read_dirs`, `write_dirs`
+  - a command: `vonalc <name> [args…]`, which answers with output and an exit code, like
+    `vonalc menu`. It can read stdin, and wait for the user in the window.
   - examples: [`plot`](./examples/plugins/plot-rust) (Rust): `plot sin(x) * x` draws the function,
-    which can be moved and zoomed; [`color`](./examples/plugins/color-ts) (TypeScript): `color teal`
-    is a color picker
+    which can be moved and zoomed, and `vonalc plot 'x^2' 1 2 3` prints values;
+    [`color`](./examples/plugins/color-ts) (TypeScript): `color teal`
+    is a color picker, and `vonalc color --format rgb teal` converts colors
   - write your own: [docs/plugins.md](./docs/plugins.md)
 
 Warning: On update you have to manually enable new plugins.
@@ -185,7 +189,7 @@ Synopsis: `vonalc commandA arg1 arg2 commandB arg1 ...`
 - `hide`: hide the window
 - `toggle`: show/hide the window
 - `set_query "something"`: writes the word "something" to the searchbar.
-- `<plugin command> [ARG ...]`: a command of a plugin, e.g. `menu`, see [menu_plugin](#menu_plugin). It takes every argument after it, so it can only be the first command.
+- `<plugin command> [ARG ...]`: a command of a plugin, e.g. `menu`, see [menu_plugin](#menu_plugin), or of a WebAssembly plugin, see [plugin_host](#plugin_host). It takes every argument after it, so it can only be the first command.
 
 # Configuration
 
@@ -199,7 +203,7 @@ Open any issues about new ideas. Tell me what plugins would you want to see.
 
 Develop your own plugins, it's easy!
 I put serious effort to make plugins both unlimited and simple.
-In any language with the [plugin_host](./docs/plugin-protocol.md), or in Rust as below.
+In any language with the [plugin_host](./docs/plugins.md), or in Rust as below.
 
 The GUI is done with [egui](https://github.com/emilk/egui), which is tailored for quick progress.
 

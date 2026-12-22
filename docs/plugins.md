@@ -11,6 +11,7 @@ A plugin builds its part of the window the same way vonal's own plugins do. It c
 - vonal's setting controls
 - text, text fields and images
 - a canvas to draw on, which reports the mouse
+- a `vonalc` command, which scripts can run, like `vonalc menu`
 
 A plugin runs in a sandbox. It can't reach anything you didn't give it.
 
@@ -29,7 +30,7 @@ vonal is built with plugin support by default. The Cargo feature is `plugin_host
 
 vonal doesn't run a plugin until its name is in `plugins`. A file that is only sitting in a plugin directory does nothing.
 
-If a name in `plugins` matches no compiled-in plugin and no `.wasm` file, vonal shows a config error. The error lists the plugins it found.
+If a name in `plugins` matches no compiled-in plugin and no `.wasm` file, vonal shows a config error. The error lists the plugins it found. The plugins that run keep running, with their state, until the list is fixed; when vonal starts with such a list, the plugins it knows start, so e.g. `vonalc menu` still works.
 
 Every save of the config is picked up:
 - a plugin that stays in the list keeps running, with its state
@@ -57,7 +58,7 @@ By default, a plugin can do these things:
 - build its UI, and read and change the query
 - copy text to the clipboard
 - open `http`, `https` and `mailto` links in your browser
-- hide the window
+- hide and show the window
 - read and write files in its own data directory. Inside the sandbox that directory is `/data`; on your disk it is `$XDG_DATA_HOME/vonal/plugins/<name>/`, or `~/.local/share/vonal/plugins/<name>/` when `$XDG_DATA_HOME` isn't set.
 
 Anything else needs your permission, in `[plugin_host.<name>]`. vonal writes this section the first time a plugin runs, with nothing allowed:
@@ -94,7 +95,7 @@ What a plugin prints is shown on vonal's own stdout and stderr, prefixed with th
 
 ## The API
 
-[`wit/vonal.wit`](../wit/vonal.wit) is the full interface, with a comment on every function. Its package is `vonal:plugin@0.1.0`. A plugin is a component of the world `vonal-plugin`.
+[`wit/vonal.wit`](../wit/vonal.wit) is the full interface, with a comment on every function. Its package is `vonal:plugin@0.1.0`. A plugin is a component of the world `vonal-plugin`, or of `vonal-command-plugin` when it has a [`vonalc` command](#a-vonalc-command).
 
 The plugin exports `plugin`, which has two functions:
 
@@ -117,9 +118,14 @@ The plugin imports these interfaces:
     - `row`: a row the keyboard can focus. Each button in it is a column.
     - `passive-row`: a row the keyboard skips
     - `end-row`
-    - `space`, `separator`, `heading`, `label`, `styled-label`
+    - `space`, `separator`, `section-title`, `label`, `styled-label`
+  - the look of vonal's own results, the same as the launcher's and the menu's:
+    - `icon(names)`: an icon of the icon theme at the start of a row, like `folder` or `firefox`, with fallbacks: `folder-music,folder`. Paths aren't shown, since a plugin can't read your files.
+    - `hint`: dim text after an item
+    - `emphasis`: `normal`, `active` (blue) or `urgent` (red)
   - buttons:
-    - `item(title, description)`
+    - `item(title, description, emphasis)`: a result
+    - `check-item(title, checked, emphasis)`: a result with a check box
     - `primary-action`, `secondary-action`, `accent-action`, `choice`, `filled-action`
   - setting controls:
     - `setting-label`
@@ -132,7 +138,7 @@ The plugin imports these interfaces:
 - `host`
   - `copy`
   - `open-url`
-  - `hide-window`
+  - `hide-window`, `show-window`
   - `set-modal`: while it's on, only this plugin runs, even with an empty search bar
   - `repaint-after`: for animations and clocks
   - `spawn`: start a program and don't wait for it
@@ -143,14 +149,44 @@ The plugin imports these interfaces:
 
 A plugin can also use the standard WASI interfaces (`wasi:cli`, `wasi:filesystem`, `wasi:clocks`, `wasi:random`, `wasi:sockets`) within its sandbox. `wasi:http` isn't provided. A plugin that needs HTTP can be given `network` and use sockets.
 
+### A `vonalc` command
+
+A plugin can have a command, like vonal's own menu has `vonalc menu`. Scripts run it as `vonalc <name> [args…]`, and `vonalc` prints what the plugin answers and exits with its exit code. The plugin is a component of the world `vonal-command-plugin`, which adds an export and an import to `vonal-plugin`.
+
+It exports `command`:
+
+- `name() -> string`: the command, usually the plugin's name. vonal asks for it when it loads the plugin.
+- `run(args, stdin)`: runs `vonalc <name> args…`. The plugin can answer right away, or later, e.g. when the user clicked something in the window. It can read and set the query, and `host.show-window` brings the window to the user.
+- `window-hidden()`: the window was hidden, e.g. by Escape. A plugin that waits for the user answers here that it was cancelled.
+
+It imports `client`, the `vonalc` that waits:
+
+- `reply(output)`: `stdout`, `stderr` and `exit-code`. Only the first reply counts.
+- `ask-for-stdin()`: `stdin` is none at first, because the input of a script may never end. With this answer, `vonalc` reads its stdin and runs the command again with it.
+- `waiting()`: whether `vonalc` still waits. It doesn't when it was stopped, e.g. with Ctrl+C.
+
+A command that isn't answered is cancelled, with exit code `1`, when the plugin gets a new command, stops, or is loaded again. A plugin that stopped answers with its error and exit code `2`.
+
+The command works while the plugin is in `plugins`. Its name can't be one of vonal's own commands (`show`, `hide`, `toggle`, `set_query`, `restart`), have spaces or start with `-`, and the commands of vonal's own plugins, like `menu`, stay theirs.
+
+The examples have commands:
+
+```sh
+vonalc plot 'x^2' 1 2 3                  # prints 1, 4 and 9, a line each
+printf '0.5\n4\n' | vonalc plot 'x^2' -  # the x values from stdin
+vonalc plot 'sin(x)'                     # shows the plot, prints the point the user clicks: x<TAB>y
+vonalc color --format rgb teal           # prints rgb(0, 128, 128)
+vonalc color                             # shows the picker, prints the color the user copies
+```
+
 ## Building a plugin
 
 The examples are complete plugins. Both of them build and run in vonal.
 
 | example | language | what it is |
 |---|---|---|
-| [`plot-rust`](../examples/plugins/plot-rust) | Rust | `plot sin(x) * x` plots functions. You can drag to move, scroll to zoom, double-click to reset, and click to pin a point and copy it. |
-| [`color-ts`](../examples/plugins/color-ts) | TypeScript | `color #3a8fd1` is a color picker. You pick on the canvas, choose a format, and copy the color. |
+| [`plot-rust`](../examples/plugins/plot-rust) | Rust | `plot sin(x) * x` plots functions. You can drag to move, scroll to zoom, double-click to reset, and click to pin a point and copy it. `vonalc plot` prints values, or the point the user clicks. |
+| [`color-ts`](../examples/plugins/color-ts) | TypeScript | `color #3a8fd1` is a color picker. You pick on the canvas, choose a format, and copy the color. Named colors are listed as results with icons under a section title. `vonalc color` converts colors, or prints the one the user copies. |
 
 ### Rust
 
@@ -209,7 +245,7 @@ cp target/wasm32-wasip2/release/hello.wasm ~/.config/vonal/plugins/
 
 Then add `"hello"` to `plugins`.
 
-The plot example builds to about 170 KB with `opt-level = "s"`, `lto = true` and `strip = true`. To build it in vonal's repository with nix:
+The plot example builds to about 180 KB with `opt-level = "s"`, `lto = true` and `strip = true`. To build it in vonal's repository with nix:
 
 ```sh
 cd examples/plugins/plot-rust
@@ -234,9 +270,9 @@ With nix, run it as `nix shell nixpkgs#nodejs -c sh -c 'npm install && npm run b
 
 `npm run build` runs three steps:
 
-1. `jco guest-types ../../../wit --world-name vonal-plugin -o types` writes TypeScript declarations for every WIT interface.
+1. `jco guest-types ../../../wit --world-name vonal-command-plugin -o types` writes TypeScript declarations for every WIT interface.
 2. `tsc --noEmit` type-checks the plugin against those declarations.
-3. `jco componentize src/color.ts --wit ../../../wit --world-name vonal-plugin --disable http fetch-event -o color.wasm` bundles the module and builds the component.
+3. `jco componentize src/color.ts --wit ../../../wit --world-name vonal-command-plugin --disable http fetch-event -o color.wasm` bundles the module and builds the component.
 
 The imports are ES modules named after the WIT interfaces. The export `plugin` must match the `plugin` interface:
 

@@ -24,7 +24,7 @@ use super::{
 };
 use crate::theme::{
     self,
-    list::{ListState, RowUi},
+    list::{self, Emphasis, ListState, RowUi},
 };
 
 /// The space on the right of something as wide as the window, like a graph
@@ -219,14 +219,8 @@ impl Frame {
         self.below().separator();
     }
 
-    pub fn heading(&mut self, text: &str) {
-        // like the section titles of the math plugin
-        self.below().label(
-            RichText::new(text)
-                .size(15.0)
-                .strong()
-                .color(Color32::from_gray(170)),
-        );
+    pub fn section_title(&mut self, text: &str) {
+        list::section_title(self.below(), text);
     }
 
     pub fn label(&mut self, text: &str) {
@@ -250,14 +244,36 @@ impl Frame {
         self.ui().add(Label::new(text).wrap(style.wrap));
     }
 
-    pub fn item(&mut self, title: &str, description: &str) -> bool {
+    pub fn item(&mut self, title: &str, description: &str, emphasis: Emphasis) -> bool {
         self.with_row(|row| {
-            let clicked = row.primary_action(title).activated;
+            let clicked = row.item_action(title, emphasis).activated;
             if !description.is_empty() {
-                row.ui.colored_label(Color32::from_gray(140), description);
+                row.hint(description);
             }
             clicked
         })
+    }
+
+    pub fn check_item(&mut self, title: &str, checked: bool, emphasis: Emphasis) -> bool {
+        self.with_row(|row| row.check_action(title, checked, emphasis).activated)
+    }
+
+    pub fn hint(&mut self, text: &str) {
+        self.with_row(|row| row.hint(text));
+    }
+
+    /// An icon of the icon theme. Paths aren't shown: a plugin can't read
+    /// the user's files, so it can't have them shown either.
+    pub fn icon(&mut self, names: Option<&str>) {
+        let names = names.map(|names| {
+            names
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.contains('/') && !name.starts_with('~'))
+                .collect::<Vec<_>>()
+                .join(",")
+        });
+        self.with_row(|row| row.icon(names.as_deref()));
     }
 
     pub fn primary_action(&mut self, text: &str) -> bool {
@@ -566,6 +582,14 @@ fn to_stroke(stroke: &ui::Stroke) -> Stroke {
     Stroke::new(clean(stroke.width, 0.0, 100.0), to_color(stroke.color))
 }
 
+fn to_emphasis(emphasis: ui::Emphasis) -> Emphasis {
+    match emphasis {
+        ui::Emphasis::Normal => Emphasis::Normal,
+        ui::Emphasis::Active => Emphasis::Active,
+        ui::Emphasis::Urgent => Emphasis::Urgent,
+    }
+}
+
 fn to_align(anchor: Anchor) -> Align2 {
     match anchor {
         Anchor::TopLeft => Align2::LEFT_TOP,
@@ -628,8 +652,8 @@ impl ui::Host for HostState {
         with_frame(|frame| frame.separator())
     }
 
-    fn heading(&mut self, text: String) -> wasmtime::Result<()> {
-        with_frame(|frame| frame.heading(&text))
+    fn section_title(&mut self, text: String) -> wasmtime::Result<()> {
+        with_frame(|frame| frame.section_title(&text))
     }
 
     fn label(&mut self, text: String) -> wasmtime::Result<()> {
@@ -640,8 +664,20 @@ impl ui::Host for HostState {
         with_frame(|frame| frame.styled_label(&text, &style))
     }
 
-    fn item(&mut self, title: String, description: String) -> wasmtime::Result<bool> {
-        with_frame(|frame| frame.item(&title, &description))
+    fn item(&mut self, title: String, description: String, emphasis: ui::Emphasis) -> wasmtime::Result<bool> {
+        with_frame(|frame| frame.item(&title, &description, to_emphasis(emphasis)))
+    }
+
+    fn check_item(&mut self, title: String, checked: bool, emphasis: ui::Emphasis) -> wasmtime::Result<bool> {
+        with_frame(|frame| frame.check_item(&title, checked, to_emphasis(emphasis)))
+    }
+
+    fn hint(&mut self, text: String) -> wasmtime::Result<()> {
+        with_frame(|frame| frame.hint(&text))
+    }
+
+    fn icon(&mut self, names: Option<String>) -> wasmtime::Result<()> {
+        with_frame(|frame| frame.icon(names.as_deref()))
     }
 
     fn primary_action(&mut self, text: String) -> wasmtime::Result<bool> {
@@ -776,10 +812,11 @@ mod tests {
     #[test]
     fn rows_are_counted_for_the_keyboard() {
         let built = build(false, |frame| {
-            frame.heading("Results");
+            frame.section_title("Results");
             for i in 0..3 {
                 frame.row(true);
-                frame.item(&format!("{i}"), "description");
+                frame.icon(Some("folder"));
+                frame.item(&format!("{i}"), "description", Emphasis::Normal);
             }
             frame.row(false);
             frame.label("not for the keyboard");

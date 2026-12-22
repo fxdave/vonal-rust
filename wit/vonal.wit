@@ -1,7 +1,8 @@
 /// The interface between vonal and its plugins.
 ///
-/// A plugin is a WebAssembly component of the world `vonal-plugin`: it
-/// exports `plugin` and imports what vonal offers below. It runs in a sandbox: see
+/// A plugin is a WebAssembly component of the world `vonal-plugin`, or
+/// `vonal-command-plugin` for one with a `vonalc` command: it exports `plugin`
+/// (and `command`) and imports what vonal offers below. It runs in a sandbox: see
 /// docs/plugins.md for what it can reach.
 ///
 /// The UI is immediate mode, like egui's: `search` is called in every frame
@@ -107,8 +108,9 @@ interface ui {
     /// A horizontal line, under the last row
     separator: func();
 
-    /// A section title, under the last row
-    heading: func(text: string);
+    /// A section title, like "Applications" over the launcher's results,
+    /// under the last row
+    section-title: func(text: string);
 
     /// Text in the row
     label: func(text: string);
@@ -126,11 +128,34 @@ interface ui {
     /// Text with a style
     styled-label: func(text: string, style: text-style);
 
+    /// Dim text in the row, which tells more about its item
+    hint: func(text: string);
+
+    /// An icon at the start of a row, like the launcher's: a name of the
+    /// icon theme, like `folder` or `firefox`, with comma separated
+    /// fallbacks, like `folder-music,folder`. Paths aren't shown. Without
+    /// one, or when it isn't found, its room is left empty, so the rows
+    /// line up.
+    icon: func(names: option<string>);
+
+    /// How an item stands out
+    enum emphasis {
+        normal,
+        /// e.g. the current one, in blue
+        active,
+        /// needs attention, in red
+        urgent,
+    }
+
     // Buttons. Each one is a column of a keyboard row. They give whether
     // they were clicked, or Enter was pressed on them, in this frame.
 
-    /// A result: its title as the main button, then its description
-    item: func(title: string, description: string) -> bool;
+    /// A result, like the launcher's: its title as the main button, in the
+    /// color of `emphasis`, then its description as a hint
+    item: func(title: string, description: string, emphasis: emphasis) -> bool;
+
+    /// A result with a check box before it, e.g. of a list to pick more of
+    check-item: func(title: string, checked: bool, emphasis: emphasis) -> bool;
 
     /// The main button of a row, without a frame
     primary-action: func(text: string) -> bool;
@@ -301,6 +326,9 @@ interface host {
     /// Hides the window, e.g. after the user picked something
     hide-window: func();
 
+    /// Shows the window, e.g. from a command of `vonalc`
+    show-window: func();
+
     /// While it's on, only this plugin runs, also while the search bar is
     /// empty, e.g. while it waits for the user to finish something
     set-modal: func(modal: bool);
@@ -335,6 +363,25 @@ interface host {
     run: func(program: string, args: list<string>, stdin: option<string>) -> result<process, string>;
 }
 
+/// The `vonalc <command>` which waits for the plugin's answer
+interface client {
+    record output {
+        stdout: string,
+        stderr: string,
+        /// 0 is success
+        exit-code: u8,
+    }
+
+    /// Whether a `vonalc` waits for an answer, it's gone when it was stopped
+    waiting: func() -> bool;
+
+    /// Answers it: what `vonalc` prints, and its exit code
+    reply: func(output: output);
+
+    /// `vonalc` runs the command again with its stdin read
+    ask-for-stdin: func();
+}
+
 interface plugin {
     /// Reads the settings with `config`. Called when vonal starts, and
     /// whenever the config file is saved. An error is shown as a config
@@ -347,6 +394,25 @@ interface plugin {
     search: func();
 }
 
+/// For plugins with a command: `vonalc <name> [args…]`. It works while the
+/// plugin is in `plugins` of the config.
+interface command {
+    /// The name of the command, usually the plugin's. It can't be one of
+    /// vonal's, like `show`, nor have spaces or start with `-`, and vonal's
+    /// own plugins keep theirs, like `menu`.
+    name: func() -> string;
+
+    /// Runs the command. Answer it with `client.reply`, now or later, e.g.
+    /// when the user picked something. `stdin` is none until the plugin
+    /// asks for it with `client.ask-for-stdin`, then `run` is called again
+    /// with it. A new command cancels the one which is still waiting. The
+    /// query can be read and set, and `host.show-window` shows the window.
+    run: func(args: list<string>, stdin: option<string>);
+
+    /// The window was hidden, e.g. by Escape
+    window-hidden: func();
+}
+
 /// A plugin
 world vonal-plugin {
     import config;
@@ -354,4 +420,11 @@ world vonal-plugin {
     import ui;
     import host;
     export plugin;
+}
+
+/// A plugin with a `vonalc` command
+world vonal-command-plugin {
+    include vonal-plugin;
+    import client;
+    export command;
 }

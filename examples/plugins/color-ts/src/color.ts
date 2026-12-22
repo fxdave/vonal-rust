@@ -1,13 +1,19 @@
 // A color picker for vonal: `color #3a8fd1` shows the color, which can be
 // changed on the canvas, and copied as hex, rgb() or hsl().
 //
+// It has a command too: `vonalc color --format rgb teal` prints
+// rgb(0, 128, 128), and `vonalc color` shows the picker and prints the
+// color the user copies.
+//
 // The types of the imports come from ../../../wit/vonal.wit, generated into
 // ./types by `npm run types`.
 
+import * as client from "vonal:plugin/client@0.1.0";
 import * as config from "vonal:plugin/config@0.1.0";
 import * as host from "vonal:plugin/host@0.1.0";
 import * as query from "vonal:plugin/query@0.1.0";
 import * as ui from "vonal:plugin/ui@0.1.0";
+import type * as Command from "vonal:plugin/command@0.1.0";
 import type * as Plugin from "vonal:plugin/plugin@0.1.0";
 
 type Color = ui.Color;
@@ -37,6 +43,8 @@ const state = {
   typed: "",
   /** the part of the canvas which is dragged */
   dragging: undefined as "square" | "hue" | undefined,
+  /** a `vonalc color` waits for the color the user copies */
+  picking: false,
 };
 
 export const plugin: typeof Plugin = {
@@ -60,10 +68,35 @@ export const plugin: typeof Plugin = {
     }
 
     const rgb = toRgb(state.color);
+    // a part of a name, like "te": the names it can be
+    const names = typed && !parse(typed) ? Object.keys(NAMES).filter((name) => name.startsWith(typed.toLowerCase())) : [];
+    if (names.length > 0) {
+      ui.sectionTitle("Named colors");
+      for (const name of names) {
+        ui.row();
+        ui.icon("color-select-symbolic,applications-graphics");
+        if (ui.item(name, NAMES[name], "normal")) {
+          query.set(state.prefix + name);
+          query.moveCursorToEnd();
+        }
+      }
+      return;
+    }
     if (typed && !parse(typed)) {
       ui.passiveRow();
       ui.styledLabel(`"${typed}" isn't a color, try #3a8fd1, rgb(58, 143, 209) or a name like teal`, {
         color: { r: 255, g: 170, b: 120, a: 255 },
+        monospace: false,
+        strong: false,
+        wrap: true,
+      });
+    }
+
+    if (state.picking && !client.waiting()) state.picking = false;
+    if (state.picking) {
+      ui.passiveRow();
+      ui.styledLabel("Copy a color to give it to vonalc", {
+        color: { r: 255, g: 140, b: 90, a: 255 },
         monospace: false,
         strong: false,
         wrap: true,
@@ -82,11 +115,75 @@ export const plugin: typeof Plugin = {
     ui.row();
     if (ui.accentAction(`Copy ${formatted}`)) {
       host.copy(formatted);
+      if (state.picking) {
+        state.picking = false;
+        client.reply({ stdout: formatted + "\n", stderr: "", exitCode: 0 });
+      }
       host.hideWindow();
     }
     if (ui.secondaryAction("Put in the search bar")) {
       query.set(state.prefix + hex(rgb));
       query.moveCursorToEnd();
+    }
+  },
+};
+
+const USAGE = `Usage: vonalc color [--format hex|rgb|hsl] [COLOR ...]
+Prints each COLOR, like #3a8fd1, rgb(58, 143, 209) or teal, in the format
+(default: hex), a line each. With - as COLOR, the colors are read from stdin.
+Without COLOR, it shows the picker, and prints the color the user copies.
+Exit status: 0 done, 1 cancelled (the window was hidden), 2 error.
+`;
+
+function reply(exitCode: number, stdout: string, stderr = "") {
+  client.reply({ stdout, stderr, exitCode });
+}
+
+export const command: typeof Command = {
+  name() {
+    return "color";
+  },
+
+  run(args: string[], stdin: string | undefined) {
+    let format = state.format;
+    const colors: string[] = [];
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === "--help" || arg === "-h") return reply(0, USAGE);
+      if (arg === "--format") {
+        const name = (args[++i] ?? "").toLowerCase();
+        format = FORMATS.findIndex((f) => f.toLowerCase() === name);
+        if (format < 0) return reply(2, "", `vonalc color: the format is hex, rgb or hsl\n`);
+      } else if (arg === "-") {
+        // `run` is called again with it
+        if (stdin === undefined) return client.askForStdin();
+        colors.push(...stdin.split("\n").map((line) => line.trim()).filter((line) => line));
+      } else {
+        colors.push(arg);
+      }
+    }
+    if (colors.length === 0 && !args.includes("-")) {
+      // the picker, where the user copies a color
+      state.format = format;
+      state.picking = true;
+      query.set(state.prefix);
+      query.moveCursorToEnd();
+      host.showWindow();
+      return;
+    }
+    let out = "";
+    for (const text of colors) {
+      const rgb = parse(text);
+      if (!rgb) return reply(2, out, `vonalc color: "${text}" isn't a color\n`);
+      out += format_(rgb, toHsv(rgb), format) + "\n";
+    }
+    reply(0, out);
+  },
+
+  windowHidden() {
+    if (state.picking) {
+      state.picking = false;
+      reply(1, "");
     }
   },
 };
