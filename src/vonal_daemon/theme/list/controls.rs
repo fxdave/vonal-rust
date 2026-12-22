@@ -182,6 +182,7 @@ impl<'a> RowUi<'a> {
         paint_text(ui, name, rect.center(), Color32::WHITE);
         RowUiAction {
             activated: response.clicked() || (focused && self.enter_pressed),
+            pointed: focused || response.hovered(),
         }
     }
 }

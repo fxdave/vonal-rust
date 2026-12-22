@@ -30,11 +30,15 @@ impl<'a> RowUi<'a> {
                 ui.visuals_mut().override_text_color = Some(fg);
                 let action_btn = Button::new(name).fill(bg);
 
-                ui.add(action_btn).clicked() || (focused && self.enter_pressed)
+                let response = ui.add(action_btn);
+                (
+                    response.clicked() || (focused && self.enter_pressed),
+                    focused || response.hovered(),
+                )
             })
             .inner;
-
-        RowUiAction { activated }
+        let (activated, pointed) = activated;
+        RowUiAction { activated, pointed }
     }
     pub fn secondary_action(&mut self, name: &str) -> RowUiAction {
         let focused = self.focused && self.focused_col == self.col;
@@ -54,10 +58,15 @@ impl<'a> RowUi<'a> {
                 ui.visuals_mut().override_text_color = Some(fg);
                 let action_btn = Button::new(name).fill(bg);
 
-                ui.add(action_btn).clicked() || (focused && self.enter_pressed)
+                let response = ui.add(action_btn);
+                (
+                    response.clicked() || (focused && self.enter_pressed),
+                    focused || response.hovered(),
+                )
             })
             .inner;
-        RowUiAction { activated }
+        let (activated, pointed) = activated;
+        RowUiAction { activated, pointed }
     }
 }
 
@@ -85,14 +94,21 @@ impl<'a> RowUi<'a> {
             .ui
             .scope(|ui| {
                 ui.visuals_mut().override_text_color = Some(fg);
-                ui.add(Button::new(name).fill(bg)).clicked() || (focused && self.enter_pressed)
+                let response = ui.add(Button::new(name).fill(bg));
+                (
+                    response.clicked() || (focused && self.enter_pressed),
+                    focused || response.hovered(),
+                )
             })
             .inner;
-        RowUiAction { activated }
+        let (activated, pointed) = activated;
+        RowUiAction { activated, pointed }
     }
 }
 
 pub struct RowUiAction {
     pub activated: bool,
+    /// focused by the keyboard, or under the mouse
+    pub pointed: bool,
 }
 

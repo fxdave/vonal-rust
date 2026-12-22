@@ -629,22 +629,33 @@ fn formula_section(
         );
         ui.add_space(4.0);
     });
-    for (name, text, monospace) in rows {
-        ui.row(|ui| {
-            row_title(ui, name);
-            if ui.secondary_action("Copy").activated {
-                copy = Some((name, text.clone()));
+    // one row: a button per format, and what the pointed one copies.
+    // The last pointed one stays, so the preview doesn't jump around.
+    let preview_id = egui::Id::new("math_formula_preview");
+    let ctx = ui.ui.ctx().clone();
+    let mut preview: usize = ctx.data(|data| data.get_temp(preview_id)).unwrap_or(0);
+    ui.row(|ui| {
+        row_title(ui, "Copy as");
+        for (i, (name, text, _)) in rows.iter().enumerate() {
+            let action = ui.choice(name, i == preview);
+            if action.activated {
+                copy = Some((*name, text.clone()));
             }
-            // what is copied
-            let mut label = RichText::new(shorten_line(&text)).color(Color32::from_gray(200));
-            if monospace {
-                // the monospace font looks bigger at the same size
-                let body = egui::TextStyle::Body.resolve(ui.ui.style()).size;
-                label = label.monospace().size(body * 0.82);
+            if action.pointed {
+                preview = i;
             }
-            ui.ui.label(label);
-        });
-    }
+        }
+        let (_, text, monospace) = &rows[preview.min(rows.len() - 1)];
+        ui.ui.add_space(6.0);
+        let mut label = RichText::new(shorten_line(text)).color(Color32::from_gray(200));
+        if *monospace {
+            // the monospace font looks bigger at the same size
+            let body = egui::TextStyle::Body.resolve(ui.ui.style()).size;
+            label = label.monospace().size(body * 0.82);
+        }
+        ui.ui.add(egui::Label::new(label).wrap(false));
+    });
+    ctx.data_mut(|data| data.insert_temp(preview_id, preview));
     copy
 }
 

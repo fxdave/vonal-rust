@@ -92,7 +92,7 @@ impl<'a> RowUi<'a> {
                 clicked || (focused && self.enter_pressed)
             })
             .inner;
-        RowUiAction { activated }
+        RowUiAction { activated, pointed: focused }
     }
 
     /// Dim text after the item, which tells more about it
@@ -144,6 +144,7 @@ impl<'a> RowUi<'a> {
         painter.galley(text_at, galley);
         RowUiAction {
             activated: response.clicked() || (focused && self.enter_pressed),
+            pointed: focused || response.hovered(),
         }
     }
 }
