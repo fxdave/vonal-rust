@@ -5,12 +5,19 @@
 
 use std::{
     io::{IsTerminal, Read},
+    net::Shutdown,
+    os::unix::net::UnixStream,
     process::ExitCode,
 };
 
 use crate::common::{Command, Commands, PluginOutput, PluginReply, EXIT_ERROR};
 
 pub trait ClientPlugin {
+    /// The arguments sent to the daemon, e.g. with what only `vonalc` knows
+    fn args(&self, args: &[String]) -> Result<Vec<String>, String> {
+        Ok(args.to_vec())
+    }
+
     /// Reads stdin, when the plugin asked for it.
     /// A terminal isn't read, nobody would type the end of it.
     fn read_stdin(&self) -> Result<String, String> {
@@ -37,14 +44,51 @@ pub trait ClientPlugin {
 struct Generic;
 impl ClientPlugin for Generic {}
 
-/// The client parts, by the name of the plugin's command
-const CLIENT_PARTS: &[(&str, fn() -> Box<dyn ClientPlugin>)] = &[];
+/// `vonalc menu`: a template file and the data command are where the
+/// script is, not where the daemon is
+struct Menu;
+impl ClientPlugin for Menu {
+    fn args(&self, args: &[String]) -> Result<Vec<String>, String> {
+        let mut sent = Vec::with_capacity(args.len() + 2);
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            if arg == "--" {
+                sent.push(arg.clone());
+                sent.extend(args.by_ref().cloned());
+                break;
+            }
+            let (name, value) = match arg.split_once('=') {
+                Some((name, value)) => (name, Some(value.to_string())),
+                None => (arg.as_str(), None),
+            };
+            let value = match (name, value) {
+                ("--template", None) => args.next().cloned(),
+                (_, value) => value,
+            };
+            match (name, value) {
+                ("--template", Some(value)) => {
+                    let text = match value.strip_prefix('@') {
+                        Some(path) => std::fs::read_to_string(path)
+                            .map_err(|error| format!("couldn't read the template {path}: {error}"))?,
+                        None => value,
+                    };
+                    sent.extend(["--template".into(), text]);
+                }
+                _ => sent.push(arg.clone()),
+            }
+        }
+        if let Ok(dir) = std::env::current_dir() {
+            sent.extend(["--cwd".into(), dir.to_string_lossy().into_owned()]);
+        }
+        Ok(sent)
+    }
+}
 
 fn client_part(name: &str) -> Box<dyn ClientPlugin> {
-    CLIENT_PARTS
-        .iter()
-        .find(|(command, _)| *command == name)
-        .map_or_else(|| Box::new(Generic) as Box<dyn ClientPlugin>, |(_, new)| new())
+    match name {
+        "menu" => Box::new(Menu),
+        _ => Box::new(Generic),
+    }
 }
 
 /// Runs the plugin's command, and returns the exit code of `vonalc`
@@ -64,29 +108,49 @@ fn request(
     name: &str,
     args: &[String],
 ) -> Result<PluginOutput, String> {
+    let args = plugin.args(args)?;
     // stdin is only read when the plugin needs it: it may be a pipe that's never closed
     let mut stdin = None;
     loop {
         let commands = Commands(vec![Command::Plugin {
             name: name.into(),
-            args: args.to_vec(),
+            args: args.clone(),
             stdin: stdin.clone(),
         }]);
-        match reply(&commands)? {
+        let mut stream = crate::send_open(&commands)?;
+        match read_reply(&mut stream)? {
             PluginReply::Output(output) => return Ok(output),
             PluginReply::NeedsStdin if stdin.is_none() => stdin = Some(plugin.read_stdin()?),
             PluginReply::NeedsStdin => return Err("the plugin asked for stdin again".into()),
+            PluginReply::StreamStdin => {
+                stream_stdin(&stream)?;
+                return match read_reply(&mut stream)? {
+                    PluginReply::Output(output) => Ok(output),
+                    _ => Err("the plugin asked for stdin again".into()),
+                };
+            }
         }
     }
 }
 
-fn reply(commands: &Commands) -> Result<PluginReply, String> {
-    let mut stream = crate::send(commands)?;
+/// Copies stdin to the daemon as it comes, while the answer is awaited
+fn stream_stdin(stream: &UnixStream) -> Result<(), String> {
+    let mut writer = stream
+        .try_clone()
+        .map_err(|error| format!("couldn't send stdin: {error}"))?;
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        if !stdin.is_terminal() {
+            // an error means the daemon has stopped reading
+            let _ = std::io::copy(&mut stdin.lock(), &mut writer);
+        }
+        let _ = writer.shutdown(Shutdown::Write);
+    });
+    Ok(())
+}
+
+fn read_reply(stream: &mut UnixStream) -> Result<PluginReply, String> {
     // the reply may come when the user has answered, which can take any time
-    let mut buffer = Vec::new();
-    stream
-        .read_to_end(&mut buffer)
-        .map_err(|error| format!("couldn't read the answer: {error}"))?;
-    bincode::deserialize(&buffer)
+    bincode::deserialize_from(stream)
         .map_err(|_| "vonal didn't answer. Is the daemon older than vonalc? Restart it.".into())
 }

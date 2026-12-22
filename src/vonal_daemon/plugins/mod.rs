@@ -477,9 +477,7 @@ mod tests {
         let args = args.iter().map(|arg| arg.to_string()).collect();
         manager.run_command(name, args, None, PluginClient::new(daemon), &mut ctx);
         let wants_window = ctx.wants_window();
-        let mut buffer = Vec::new();
-        stream.read_to_end(&mut buffer).unwrap();
-        (bincode::deserialize(&buffer).unwrap(), wants_window)
+        (bincode::deserialize_from(&mut stream).unwrap(), wants_window)
     }
 
     #[test]
@@ -520,8 +518,8 @@ mod tests {
         };
         assert_eq!(output.exit_code, 0);
         assert!(output.stdout.starts_with("Usage: vonalc menu"));
-        // the items are asked from the client
-        assert_eq!(run(&mut manager, "menu", &[]).0, PluginReply::NeedsStdin);
+        // the items are read from the client as they come
+        assert_eq!(run(&mut manager, "menu", &[]).0, PluginReply::StreamStdin);
     }
 
     #[cfg(feature = "menu_plugin")]

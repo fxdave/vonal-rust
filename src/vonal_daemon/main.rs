@@ -1,5 +1,4 @@
 use std::error::Error;
-use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::{fs, os::unix::net::UnixListener, sync::mpsc, time::Duration, time::Instant};
@@ -96,15 +95,8 @@ fn start_socket(tx: &mpsc::Sender<UserEvent>) -> Result<(), Box<dyn Error>> {
             eprintln!("Failed to set a read timeout: {error}");
         }
 
-        // Read the whole message. A single read can return a partial one,
-        // which then fails to decode.
-        let mut buffer = Vec::new();
-        if let Err(error) = stream.read_to_end(&mut buffer) {
-            eprintln!("Failed to read from a client: {error}");
-            continue;
-        }
-
-        match bincode::deserialize(&buffer) {
+        // One message: a plugin may read the client's stdin after it
+        match bincode::deserialize_from(&mut stream) {
             Ok(commands) => {
                 let commands: Commands = commands;
                 // a plugin answers its command on the same connection
@@ -116,7 +108,7 @@ fn start_socket(tx: &mpsc::Sender<UserEvent>) -> Result<(), Box<dyn Error>> {
                 tx.send(UserEvent::CliCommands(commands, client))?
             }
             Err(error) => {
-                eprintln!("Failed to decode a command ({} bytes): {error}", buffer.len());
+                eprintln!("Failed to read a command: {error}");
             }
         }
     }

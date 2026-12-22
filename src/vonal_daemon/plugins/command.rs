@@ -33,6 +33,19 @@ impl PluginClient {
         self.send(&PluginReply::NeedsStdin);
     }
 
+    /// `vonalc` sends its stdin as it comes, on the returned connection,
+    /// until the end. The client still waits for the reply.
+    #[allow(dead_code)]
+    pub fn stream_stdin(&mut self) -> Option<UnixStream> {
+        let mut stream = self.stream.as_ref()?.try_clone().ok()?;
+        let bytes = bincode::serialize(&PluginReply::StreamStdin).ok()?;
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+        stream.write_all(&bytes).ok()?;
+        // the read timeout of the command is shared with the reader
+        let _ = stream.set_read_timeout(None);
+        Some(stream)
+    }
+
     fn send(&mut self, reply: &PluginReply) {
         let Some(mut stream) = self.stream.take() else {
             return;
@@ -149,6 +162,23 @@ mod tests {
         let (stream, client) = connection();
         client.ask_for_stdin();
         assert_eq!(read_reply(stream), PluginReply::NeedsStdin);
+    }
+
+    #[test]
+    fn streams_stdin_then_replies() {
+        let (mut stream, mut client) = connection();
+        let mut reader = client.stream_stdin().unwrap();
+        let reply: PluginReply = bincode::deserialize_from(&mut stream).unwrap();
+        assert_eq!(reply, PluginReply::StreamStdin);
+        stream.write_all(b"a\nb").unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+        let mut stdin = String::new();
+        reader.read_to_string(&mut stdin).unwrap();
+        assert_eq!(stdin, "a\nb");
+        // half closed isn't gone
+        assert!(!client.is_gone());
+        client.reply(PluginOutput::stdout("b\n".into()));
+        assert_eq!(read_reply(stream), PluginReply::Output(PluginOutput::stdout("b\n".into())));
     }
 
     #[test]

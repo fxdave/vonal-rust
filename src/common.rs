@@ -98,6 +98,9 @@ pub enum PluginReply {
     Output(PluginOutput),
     /// The plugin needs stdin: the client sends the command again with it
     NeedsStdin,
+    /// The plugin reads stdin as it comes: the client copies it to the
+    /// connection, closes its writing side at the end, and waits for the output
+    StreamStdin,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

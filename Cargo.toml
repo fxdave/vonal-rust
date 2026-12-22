@@ -15,7 +15,7 @@ path = "src/vonal_client/main.rs"
 default = ["menu_plugin", "launcher_plugin", "math_plugin", "pass_plugin", "plugin_host"]
 launcher_plugin = ["freedesktop-desktop-entry", "regex"]
 math_plugin = []
-menu_plugin = []
+menu_plugin = ["dep:minijinja"]
 pass_plugin = []
 plugin_host = ["dep:wasmtime", "dep:wasmtime-wasi", "dep:tokio", "dep:bytes"]
 
@@ -34,6 +34,9 @@ serde_json = { version = "1.0", features = ["preserve_order"] }
 libc = "0.2"
 # math_plugin: copy a graph as an image; plugin_host: its PNG images
 png = "0.17"
+
+# menu_plugin: templates
+minijinja = { version = "2", optional = true, default-features = false, features = ["builtins", "serde", "preserve_order"] }
 
 # configuration
 toml = "0.7.6"

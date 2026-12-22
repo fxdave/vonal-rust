@@ -42,6 +42,16 @@ fn main() -> ExitCode {
 
 /// Sends the commands, the daemon may answer on the returned stream
 fn send(commands: &Commands) -> Result<UnixStream, String> {
+    let stream = send_open(commands)?;
+    // the daemon reads until the end, then it can answer
+    stream
+        .shutdown(Shutdown::Write)
+        .map_err(|error| format!("couldn't send message: {error}"))?;
+    Ok(stream)
+}
+
+/// Like `send`, but the writing side stays open, e.g. for stdin
+fn send_open(commands: &Commands) -> Result<UnixStream, String> {
     let socket = socket_path();
 
     // Connect to socket
@@ -60,11 +70,5 @@ fn send(commands: &Commands) -> Result<UnixStream, String> {
     stream
         .write_all(&command_binary)
         .map_err(|error| format!("couldn't send message: {error}"))?;
-
-    // the daemon reads until the end, then it can answer
-    stream
-        .shutdown(Shutdown::Write)
-        .map_err(|error| format!("couldn't send message: {error}"))?;
-
     Ok(stream)
 }
