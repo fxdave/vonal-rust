@@ -168,7 +168,9 @@ It imports `client`, the `vonalc` that waits:
 
 A command that isn't answered is cancelled, with exit code `1`, when the plugin gets a new command, stops, or is loaded again. A plugin that stopped answers with its error and exit code `2`.
 
-The command works while the plugin is in `plugins`. Its name can't be one of vonal's own commands (`show`, `hide`, `toggle`, `set_query`, `restart`), have spaces or start with `-`, and the commands of vonal's own plugins, like `menu`, stay theirs.
+The command works while the plugin is in `plugins`. Its name can't be one of vonal's own commands (`show`, `hide`, `toggle`, `set_query`, `restart`, `completions`), have spaces or start with `-`, and the commands of vonal's own plugins, like `menu`, stay theirs.
+
+Its arguments can be completed in the shell (`vonalc completions`): a component of the world `vonal-completing-plugin` also exports `completion`, with `complete(args) -> list<tuple<string, string>>`, the candidates for the last argument, each with a description, which can be empty. It's optional: a plugin without it works as before.
 
 The examples have commands:
 

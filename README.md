@@ -97,16 +97,16 @@ A configurable password manager plugin. It works with every password managers, h
 
 ## menu_plugin
 
-A menu for scripts, like `dmenu` or `zenity`: `vonalc menu` asks the user in the window and prints the answer.
+A menu for scripts, like `dmenu` or `zenity`: `vonalc menu` asks the user in the window. It prints what was picked, one per line; `--output` is a template for anything else; `--output-fields-json` prints the form's fields.
 
 ```sh
-ls | vonalc menu                                # prints the picked line
-ls | vonalc menu --multi                        # the picked lines, one per line
+ls | vonalc menu                                # the picked line
+ls | vonalc menu --multi                        # the picked lines
 name=$(vonalc menu --text --prompt 'Your name?')
 vonalc menu --confirm 'Shut down?' && systemctl poweroff
 ```
 
-Options: `--prompt TEXT`, `--multi`, `--text` (typed text is an answer too), `--password`, `--confirm QUESTION`, `--default VALUE`, `--timeout SECONDS`, `--template`, `--data`, `--help`. Items are the arguments, or the lines of stdin, shown as they come.
+Items are the arguments, or the lines of stdin, shown as they come. See `vonalc menu --help` for every option.
 
 A richer menu is a [Jinja template](https://docs.rs/minijinja/latest/minijinja/syntax/index.html) of vonal's components, rendered again as the data comes. `--template TEXT`, or `--template @file.jinja`:
 
@@ -124,28 +124,35 @@ ls ~ | vonalc menu --prompt Open --template '
 <Row value="firefox" icon="firefox" description="Web browser">Firefox</Row>'
 ```
 
-`--data COMMAND` reads the data from a command (run with `sh -c`, in the current directory) instead of stdin. If it has `VONAL_QUERY` in it, it runs again as you type, with the query in `$VONAL_QUERY`, and it filters the rows instead of vonal. If it fails, its stderr is shown.
+`--data COMMAND` reads the data from a command (run with `sh -c`, where `vonalc` runs, with its environment) instead of stdin. If it has `VONAL_QUERY` in it, it runs again as you type, with the query in `$VONAL_QUERY`, and it filters the rows instead of vonal. If it fails, its stderr is shown. `<Row file>` shows a file with its icon:
 
 ```sh
-vonalc menu --prompt Package --data '[ -z "$VONAL_QUERY" ] || nix search nixpkgs "$VONAL_QUERY" --json' --template '
+vonalc menu --data 'find ~ -maxdepth 4 -iname "*$VONAL_QUERY*"' --template '{% for f in lines %}<Row file="{{ f }}"/>{% endfor %}'
+```
+
+The data is text lines, or JSON with `--json`:
+
+```sh
+vonalc menu --prompt Package --json --data '[ -z "$VONAL_QUERY" ] || nix search nixpkgs "$VONAL_QUERY" --json' --template '
 {% if loading %}<Text>Searching…</Text>{% endif %}
 {% for name, p in data | items %}<Row value="{{ p.pname }}" description="{{ p.description }}">{{ p.pname }} {{ p.version }}</Row>{% endfor %}'
 ```
 
-With named fields, it prints a JSON object, for `jq`:
+A form, and its answers for the shell:
 
 ![Menu dialog](./docs/menu-plugin-form.png)
 
 ```sh
-vonalc menu --prompt Screenshot --template '
+eval "$(vonalc menu --prompt Screenshot --template '
 <Text>What to capture, and how</Text>
 <Select name="area" label="Area" options="Screen,Window,Region" value="Window"/>
 <Checkbox name="pointer" label="Show the pointer"/>
 <Input name="file" label="File name" placeholder="shot.png"/>
 <Input name="delay" label="Delay" type="number"/>
-<Button value="take">Take it</Button> <Button value="cancel">Cancel</Button>' </dev/null
+<Button value="take">Take it</Button> <Button value="cancel">Cancel</Button>' \
+  --output 'picked={{ picked|shell }} area={{ area|shell }} file={{ file|shell }}')"
 ```
-prints `{"picked":"take","area":"Region","pointer":true,"file":"my shot.png","delay":2.5}`.
+With `--output-fields-json` instead, it prints `{"area":"Region","pointer":true,"file":"my shot.png","delay":2.5,"picked":["take"]}`.
 
 | Component | |
 |---|---|
@@ -153,15 +160,16 @@ prints `{"picked":"take","area":"Region","pointer":true,"file":"my shot.png","de
 | `<Text>…</Text>` | a message |
 | `<Image src="…"/>` | a picture: a path, or an icon name |
 | `<Row value icon description selected disabled active urgent>Label</Row>` | a row to pick, it prints its `value` (default: the label). `icon` is an icon name or a path. It may have `Button`s |
+| `<Row file="/path"/>` | a file: its path is the value and the label (with `~`), its type the icon |
 | `<Button value key="Alt+t">Terminal</Button>` | in a row, or in a row of buttons. Picking it prints its value. `key` works on the focused row |
 | `<Select name label options="a,b,c" value multiple/>` | one of the options (a list of them with `multiple`) |
 | `<Checkbox name label checked/>` | true or false |
 | `<Input name label placeholder type="text\|password\|number" value/>` | typed text, or a number |
 
   - `true`/`false` attributes can be bare: `selected`. `{{ … }}` is escaped, so any text is safe in it. A mistake exits with `2` and tells where: `--template template line 3, column 3: unknown component <Rwo>, did you mean <Row>?`
-  - the data in the template: `lines` (the lines of the data), `items` (each JSON value, for JSON Lines), `data` (the JSON document; an object's fields are variables too), `loading` (true until the data has all come). The data is JSON if it starts with `{` or `[`.
-  - output: the picked row's or button's value, a line for each with `--multi`. With named fields, a JSON object: `"picked"`, then each field by its name.
-  - keys: typing filters, Enter picks, Escape cancels. With `--multi` Enter checks, Ctrl+Enter is done. In a dialog, Enter in a text field goes to the next row.
+  - the template's variables: `lines` (the lines of the data), with `--json` `items` (each value of JSON Lines) and `data` (the JSON document, an object's fields are variables too), and `loading` (true until the data has all come). Stdin is only read when the template uses the data.
+  - `--output`'s variables: `picked` (the list of picked values), `fields`, and each field by its name. `|shell` quotes a value for `eval`, a list as words.
+  - keys: typing filters, Enter picks, Escape cancels. With `--multi` Enter checks, Ctrl+Enter is done. In a form, Enter in a text field goes to the next row.
   - exit status: `0` answered, `1` cancelled or "no" to `--confirm`, `2` error
   - while a menu is open, the other plugins don't run. It works even if `plugins` in the config doesn't list it.
 
@@ -200,6 +208,14 @@ Synopsis: `vonalc commandA arg1 arg2 commandB arg1 ...`
 - `toggle`: hide the window if it's open on the focused monitor, otherwise `show` it
 - `set_query "something"`: writes the word "something" to the searchbar.
 - `<plugin command> [ARG ...]`: a command of a plugin, e.g. `menu`, see [menu_plugin](#menu_plugin), or of a WebAssembly plugin, see [plugin_host](#plugin_host). It takes every argument after it, so it can only be the first command.
+
+## Completion
+
+`vonalc completions fish|bash|zsh` prints a completion script, which completes vonal's commands, and the commands and options of the plugins from the running daemon:
+
+- fish: `vonalc completions fish > ~/.config/fish/completions/vonalc.fish`
+- bash: `vonalc completions bash > ~/.local/share/bash-completion/completions/vonalc`
+- zsh: `source <(vonalc completions zsh)` in `~/.zshrc`, after `compinit`
 
 # Configuration
 
