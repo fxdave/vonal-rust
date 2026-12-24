@@ -4,13 +4,13 @@ use std::{
     process::{Command, Stdio},
 };
 
-/// Copies a PNG image, with wl-copy on Wayland or xclip on X11 (xsel can't copy images)
 pub fn copy_image_to_clipboard(png: &[u8]) {
+    // xsel can't copy images
     let candidates: &[(&str, &[&str])] = &[
         ("wl-copy", &["--type", "image/png"]),
         ("xclip", &["-selection", "clipboard", "-t", "image/png"]),
     ];
-    match find_tool(candidates) {
+    match find_installed_tool(candidates) {
         Some((program, args)) => {
             if let Err(error) = run(program, args, png) {
                 eprintln!("failed to copy the image with {program}: {error}");
@@ -27,7 +27,7 @@ pub fn copy_to_clipboard(input: &str) {
         ("xclip", &["-selection", "c"]),
     ];
 
-    match find_tool(candidates) {
+    match find_installed_tool(candidates) {
         Some((program, args)) => {
             if let Err(error) = run(program, args, input.as_bytes()) {
                 eprintln!("failed to copy with {program}: {error}");
@@ -42,9 +42,8 @@ fn is_wayland() -> bool {
     env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty())
 }
 
-/// The first program that's installed. wl-copy only works on Wayland, the
-/// X11 tools work everywhere through XWayland.
-fn find_tool<'a>(candidates: &'a [(&'a str, &'a [&'a str])]) -> Option<&'a (&'a str, &'a [&'a str])> {
+/// wl-copy only works on Wayland, the X11 tools work everywhere through XWayland
+fn find_installed_tool<'a>(candidates: &'a [(&'a str, &'a [&'a str])]) -> Option<&'a (&'a str, &'a [&'a str])> {
     let is_wayland = is_wayland();
     candidates
         .iter()

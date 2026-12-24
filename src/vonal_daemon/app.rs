@@ -8,7 +8,7 @@ use egui_extras::RetainedImage;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 
 use crate::{
-    common::Env,
+    common::{Caller, Completion},
     config::{ConfigBuilder, ConfigError, Dimension},
     plugins::{CommandContext, PluginClient, PluginContext, PluginManager, Preparation},
     theme::list::ListState,
@@ -44,9 +44,7 @@ pub struct App {
     pub reset_search_input_cursor: bool,
     prompt_icon: RetainedImage,
     plugin_manager: PluginManager,
-    /// Of the config file, until it's fixed
     config_error: Option<String>,
-    /// Of a plugin, from the last search
     plugin_error: Option<String>,
     window_visible: bool,
 }
@@ -211,28 +209,25 @@ impl App {
         });
     }
 
-    /// Runs `vonalc <name> [args…]`, returns whether the plugin wants the window to be shown
+    #[must_use = "the plugin may want the window to be shown"]
     pub fn run_plugin_command(
         &mut self,
         name: &str,
         args: Vec<String>,
         stdin: Option<String>,
         client: PluginClient,
-        cwd: Option<String>,
-        env: Env,
+        caller: Caller,
     ) -> bool {
         let mut ctx = CommandContext::new(&mut self.query);
-        (ctx.cwd, ctx.env) = (cwd, env);
+        ctx.caller = caller;
         self.plugin_manager.run_command(name, args, stdin, client, &mut ctx);
         ctx.wants_window()
     }
 
-    /// The candidates for the last of the words of `vonalc`, the first is a plugin's command
-    pub fn complete(&mut self, words: &[String]) -> Vec<(String, String)> {
-        self.plugin_manager.complete(words)
+    pub fn complete_last_word(&mut self, words: &[String], cwd: Option<&str>) -> Vec<Completion> {
+        self.plugin_manager.complete_last_word(words, cwd)
     }
 
-    /// Tells the plugins when the window was hidden
     pub fn set_window_visible(&mut self, visible: bool) {
         if self.window_visible && !visible {
             self.plugin_manager.window_hidden(&mut CommandContext::new(&mut self.query));
@@ -240,13 +235,12 @@ impl App {
         self.window_visible = visible;
     }
 
-    /// The error of the config file, `None` once it's fixed
-    pub fn set_error(&mut self, error: Option<String>) {
+    pub fn set_config_error(&mut self, error: Option<String>) {
         self.config_error = error;
     }
 
-    /// The error to show instead of the results. A plugin waiting for the
-    /// user, e.g. a menu, can still be answered: the error comes after it.
+    /// A plugin which waits for the user, e.g. a menu, can still be answered:
+    /// the error is shown after it.
     fn shown_error(&self) -> Option<String> {
         if self.plugin_manager.is_modal() {
             return None;
@@ -316,13 +310,11 @@ impl App {
             .plugin_manager
             .search(ui, &mut PluginContext::new(&mut self.query, gl_window, ctx));
 
-        // only the plugins' error: a config error stays until the config is fixed
         self.plugin_error = post_operation.error;
     }
 
     fn render_error_screen(&self, ui: &mut egui::Ui, error: &String) {
         ui.add_space(15.);
-        // a long error, e.g. one which lists plugins, is broken into lines
         egui::Frame::none().inner_margin(egui::Margin::symmetric(15., 0.)).show(ui, |ui| {
             ui.add(
                 egui::Label::new(
@@ -370,7 +362,6 @@ impl App {
             self.reset_search_input_cursor = false;
         }
 
-        // unless a plugin's text field has it
         if !crate::theme::is_focus_kept(ui.ctx()) {
             ui.memory_mut(|memory| {
                 memory.request_focus(Id::new(SEARCH_INPUT_ID));
@@ -400,6 +391,23 @@ impl App {
                 window.set_visible(false);
             }
             self.query = String::new();
+        }
+    }
+}
+
+#[cfg(all(test, feature = "plugin_host"))]
+mod tests {
+    use super::*;
+    use crate::plugins::{is_compiled_plugin, is_valid_plugin_name};
+
+    #[test]
+    fn plugins_cant_have_the_name_of_a_setting() {
+        let mut builder = ConfigBuilder::default();
+        builder.set("plugins", Vec::<String>::new());
+        let configured = App::new().configure(builder).unwrap();
+        assert!(configured.names().any(|name| name == "window"));
+        for name in configured.names().filter(|name| !is_compiled_plugin(name)) {
+            assert!(!is_valid_plugin_name(name), "{name} is missing from RESERVED_NAMES");
         }
     }
 }

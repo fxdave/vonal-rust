@@ -11,13 +11,15 @@ use config::ConfigBuilder;
 use derive_more::{Display, Error};
 use egui_glow::glow::{self};
 use egui_glow::painter::Context;
+use plugins::PluginClient;
 use windowing::GlutinWindowContext;
 use winit::event::{Event, StartCause, WindowEvent};
 use winit::event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopWindowTarget};
 use winit::platform::run_return::EventLoopExtRunReturn;
 
 mod app;
-#[path = "../common.rs"]
+#[allow(dead_code)]
+#[path = "../common/mod.rs"]
 mod common;
 mod config;
 mod plugins;
@@ -40,11 +42,9 @@ fn main() {
     });
 
     // start listening for config file changes
-    // a wrong config, e.g. a plugin which isn't installed anymore, is shown
-    // in the window, like when the config is saved
     match app.configure(ConfigBuilder::new_safe()) {
         Ok(config_builder) => config_builder.save().unwrap(),
-        Err(error) => app.set_error(Some(describe_config_error(error))),
+        Err(error) => app.set_config_error(Some(describe_config_error(error))),
     }
     thread::spawn(move || {
         if let Err(error) = start_config_watcher(&tx) {
@@ -95,21 +95,9 @@ fn start_socket(tx: &mpsc::Sender<UserEvent>) -> Result<(), Box<dyn Error>> {
             eprintln!("Failed to set a read timeout: {error}");
         }
 
-        // One message: a plugin may read the client's stdin after it
         match bincode::deserialize_from(&mut stream) {
-            Ok(commands) => {
-                let commands: Commands = commands;
-                // a plugin answers its command on the same connection
-                let wants_answer = commands
-                    .0
-                    .iter()
-                    .any(|command| matches!(command, Command::Plugin { .. } | Command::Complete { .. }));
-                let client = wants_answer.then_some(stream);
-                tx.send(UserEvent::CliCommands(commands, client))?
-            }
-            Err(error) => {
-                eprintln!("Failed to read a command: {error}");
-            }
+            Ok(commands) => tx.send(UserEvent::CliCommands(commands, stream))?,
+            Err(error) => eprintln!("Failed to read a command: {error}"),
         }
     }
 
@@ -232,9 +220,9 @@ fn handle_platform_event(
                 match result {
                     Ok(_) => {
                         println!("Config has reloaded");
-                        app.set_error(None);
+                        app.set_config_error(None);
                     }
-                    Err(error) => app.set_error(Some(describe_config_error(error))),
+                    Err(error) => app.set_config_error(Some(describe_config_error(error))),
                 }
                 gl_window.window().request_redraw();
             }
@@ -243,7 +231,6 @@ fn handle_platform_event(
         _ => {}
     }
 
-    // e.g. Escape, `vonalc hide`, toggle or closing the window
     app.set_window_visible(gl_window.should_be_visible());
 }
 
@@ -263,11 +250,12 @@ fn describe_config_error(error: ConfigError) -> String {
 
 fn parse_cli(
     commands: Vec<Command>,
-    mut client: Option<UnixStream>,
+    client: UnixStream,
     event_loop: &EventLoopWindowTarget<UserEvent>,
     gl_window: &mut GlutinWindowContext,
     app: &mut app::App,
 ) {
+    let mut unanswered_client = Some(client);
     for command in commands {
         match command {
             Command::Show => bring_window(event_loop, gl_window),
@@ -279,18 +267,18 @@ fn parse_cli(
                 gl_window.window().request_redraw();
             }
             Command::Restart => restart(),
-            Command::Complete { words } => {
-                if let Some(client) = client.take() {
-                    plugins::PluginClient::new(client).completions(app.complete(&words));
+            Command::CompleteLastWord { words, cwd } => {
+                if let Some(client) = unanswered_client.take() {
+                    let candidates = app.complete_last_word(&words, cwd.as_deref());
+                    PluginClient::new(client).reply_with_completions(candidates);
                 }
             }
-            Command::Plugin { name, args, stdin, cwd, env } => {
-                let Some(client) = client.take() else {
+            Command::Plugin { name, args, stdin, caller } => {
+                let Some(client) = unanswered_client.take() else {
                     continue;
                 };
-                let client = plugins::PluginClient::new(client);
-                if app.run_plugin_command(&name, args, stdin, client, cwd, env) {
-                    // where the user is, like `show`, also from another workspace
+                let wants_window = app.run_plugin_command(&name, args, stdin, PluginClient::new(client), caller);
+                if wants_window {
                     bring_window(event_loop, gl_window);
                     gl_window.window().focus_window();
                 }
@@ -400,8 +388,7 @@ fn redraw(
     egui_glow.paint(gl_window.window());
     // draw things on top of egui here
 
-    // a plugin asked for an image, like of a graph
-    utils::screenshot::handle_request(&gl, &egui_glow.egui_ctx);
+    utils::screenshot::draw_requested_image(&gl, &egui_glow.egui_ctx);
     if let Err(error) = gl_window.swap_buffers() {
         eprintln!("Failed to present a frame: {error}");
     }
@@ -424,7 +411,6 @@ enum UserEvent {
     Quit,
     /// egui asked for a repaint from outside a frame
     Repaint,
-    /// The client waits for an answer, if it sent a plugin's command
-    CliCommands(Commands, Option<UnixStream>),
+    CliCommands(Commands, UnixStream),
     ConfigEvent(ConfigEvent),
 }

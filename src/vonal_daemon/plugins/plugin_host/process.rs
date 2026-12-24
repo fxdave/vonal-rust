@@ -7,27 +7,25 @@ use std::{
     thread,
 };
 
-/// What a finished program printed
 #[derive(Clone, Debug, PartialEq)]
-pub struct Finished {
+pub struct ProcessResult {
     pub status: Option<i32>,
     pub stdout: String,
     pub stderr: String,
 }
 
-/// A program started with `run`, its output is collected in the background
+/// Its output is collected in the background
 pub struct Process {
     pid: u32,
-    finished: Arc<Mutex<Option<Finished>>>,
+    finished: Arc<Mutex<Option<ProcessResult>>>,
 }
 
 impl Process {
-    /// Starts it, `done` is called when it finished
     pub fn start(
         program: &str,
         args: &[String],
         stdin: Option<String>,
-        done: impl FnOnce() + Send + 'static,
+        on_finished: impl FnOnce() + Send + 'static,
     ) -> std::io::Result<Self> {
         let mut child = Command::new(program)
             .args(args)
@@ -40,8 +38,8 @@ impl Process {
             .stderr(Stdio::piped())
             .spawn()?;
         let pid = child.id();
-        // in its own thread, so a program which prints a lot before it
-        // reads all its input doesn't wait for vonal forever
+        // a program may print a lot before it reads all of its input, which would
+        // be a deadlock on one thread
         if let (Some(mut pipe), Some(stdin)) = (child.stdin.take(), stdin) {
             thread::spawn(move || {
                 let _ = pipe.write_all(stdin.as_bytes());
@@ -51,12 +49,12 @@ impl Process {
         let thread_finished = finished.clone();
         thread::spawn(move || {
             let result = match child.wait_with_output() {
-                Ok(output) => Finished {
+                Ok(output) => ProcessResult {
                     status: output.status.code(),
                     stdout: String::from_utf8_lossy(&output.stdout).to_string(),
                     stderr: String::from_utf8_lossy(&output.stderr).to_string(),
                 },
-                Err(error) => Finished {
+                Err(error) => ProcessResult {
                     status: None,
                     stdout: String::new(),
                     stderr: error.to_string(),
@@ -65,23 +63,21 @@ impl Process {
             if let Ok(mut finished) = thread_finished.lock() {
                 *finished = Some(result);
             }
-            done();
+            on_finished();
         });
         Ok(Self { pid, finished })
     }
 
-    /// Its output, once it has finished
-    pub fn poll(&self) -> Option<Finished> {
+    pub fn result_if_finished(&self) -> Option<ProcessResult> {
         self.finished.lock().ok()?.clone()
     }
 
-    /// Stops it, if it still runs
-    pub fn kill(&self) {
+    pub fn kill_if_running(&self) {
         let Ok(finished) = self.finished.lock() else {
             return;
         };
-        // its output is stored right after it was reaped, so the pid is
-        // its own, but for that moment
+        // the result is stored right after the process was reaped, so until then
+        // the pid isn't another one's
         if finished.is_none() {
             // SAFETY: only sends a signal
             unsafe {
@@ -93,20 +89,19 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        self.kill();
+        self.kill_if_running();
     }
 }
 
-/// Starts a program which runs on its own, like an application
-pub fn spawn(program: &str, args: &[String]) -> std::io::Result<()> {
+pub fn spawn_detached(program: &str, args: &[String]) -> std::io::Result<()> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    // reaped when it ends, so it isn't left as a zombie
-    thread::spawn(move || child.wait());
+    let reap_zombie = move || child.wait();
+    thread::spawn(reap_zombie);
     Ok(())
 }
 
@@ -128,8 +123,8 @@ mod tests {
         .unwrap();
         receiver.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(
-            process.poll(),
-            Some(Finished {
+            process.result_if_finished(),
+            Some(ProcessResult {
                 status: Some(3),
                 stdout: "hello".into(),
                 stderr: "err\n".into(),
@@ -143,9 +138,9 @@ mod tests {
         let process =
             Process::start("sleep", &["30".into()], None, move || sender.send(()).unwrap())
                 .unwrap();
-        assert_eq!(process.poll(), None);
-        process.kill();
+        assert_eq!(process.result_if_finished(), None);
+        process.kill_if_running();
         receiver.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(process.poll().unwrap().status, None);
+        assert_eq!(process.result_if_finished().unwrap().status, None);
     }
 }

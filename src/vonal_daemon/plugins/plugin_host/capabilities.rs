@@ -8,18 +8,16 @@ use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder};
 use super::output::GuestOutput;
 use crate::config::{ConfigBuilder, ConfigError, FromConfig, ToConfig};
 
-/// Where a plugin's data directory is in the sandbox
-pub const DATA_DIR: &str = "/data";
+const DATA_DIR_IN_SANDBOX: &str = "/data";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Capabilities {
-    /// The programs it may start, `"*"` for any
+    /// Names of programs, `"*"` is any
     pub spawn: Vec<String>,
     /// TCP, UDP and name lookups
     pub network: bool,
-    /// Directories it may read, at the same path in the sandbox
+    /// They have the same path in the sandbox, like `write_dirs`
     pub read_dirs: Vec<String>,
-    /// Directories it may read and write, at the same path in the sandbox
     pub write_dirs: Vec<String>,
 }
 
@@ -30,30 +28,27 @@ impl Capabilities {
         builder.group("plugin_host", |builder| {
             builder.group(name, |builder| {
                 let none = || Vec::<String>::new().to_config();
-                capabilities.spawn = entry(builder, name, "spawn", none())?;
-                capabilities.network = entry(builder, name, "network", false.to_config())?;
-                capabilities.read_dirs = entry(builder, name, "read_dirs", none())?;
-                capabilities.write_dirs = entry(builder, name, "write_dirs", none())?;
+                capabilities.spawn = get_or_create(builder, name, "spawn", none())?;
+                capabilities.network = get_or_create(builder, name, "network", false.to_config())?;
+                capabilities.read_dirs = get_or_create(builder, name, "read_dirs", none())?;
+                capabilities.write_dirs = get_or_create(builder, name, "write_dirs", none())?;
                 Ok(())
             })
         })?;
         Ok(capabilities)
     }
 
-    /// Whether the plugin `name` may start `program`
-    pub fn may_run(&self, name: &str, program: &str) -> Result<(), String> {
+    pub fn check_may_run(&self, plugin_name: &str, program: &str) -> Result<(), String> {
         if self.spawn.iter().any(|allowed| allowed == "*" || allowed == program) {
             return Ok(());
         }
         Err(format!(
-            "the plugin \"{name}\" isn't allowed to run \"{program}\". \
-             The user can allow it with spawn = [\"{program}\"] under [plugin_host.{name}] in the config."
+            "the plugin \"{plugin_name}\" isn't allowed to run \"{program}\". \
+             The user can allow it with spawn = [\"{program}\"] under [plugin_host.{plugin_name}] in the config."
         ))
     }
 
-    /// The sandbox of a plugin: its data directory, the allowed
-    /// directories and network, its output to vonal's
-    pub fn wasi(
+    pub fn create_sandbox(
         &self,
         name: &str,
         data_dir: &Path,
@@ -65,15 +60,14 @@ impl Capabilities {
             .args(&[name])
             .stdout(stdout)
             .stderr(stderr)
-            // the calls of a plugin are short, a thread for each file
-            // operation would only slow them down
+            // the calls are short, other threads would only slow them down
             .allow_blocking_current_thread(true);
 
         std::fs::create_dir_all(data_dir).map_err(|error| {
             format!("couldn't create its data directory {}: {error}", data_dir.display())
         })?;
         builder
-            .preopened_dir(data_dir, DATA_DIR, FsPerms::ReadWrite)
+            .preopened_dir(data_dir, DATA_DIR_IN_SANDBOX, FsPerms::ReadWrite)
             .map_err(|error| format!("couldn't open {}: {error}", data_dir.display()))?;
 
         let dirs = self
@@ -105,8 +99,8 @@ impl Capabilities {
     }
 }
 
-/// A setting of `[plugin_host.<name>]`, with the setting's full name in the error
-fn entry<T: FromConfig>(
+/// Like `ConfigBuilder::get_or_create`, with the full name of the setting in the error
+fn get_or_create<T: FromConfig>(
     builder: &mut ConfigBuilder,
     name: &str,
     key: &str,
@@ -125,7 +119,6 @@ fn entry<T: FromConfig>(
     })
 }
 
-/// `~/notes` is in the home directory
 fn expand_home(path: &str) -> PathBuf {
     match path.strip_prefix("~/") {
         Some(rest) => match std::env::var_os("HOME") {
@@ -145,19 +138,18 @@ mod tests {
         let mut builder = ConfigBuilder::default();
         let capabilities = Capabilities::configure(&mut builder, "todo").unwrap();
         assert_eq!(capabilities, Capabilities::default());
-        assert!(capabilities.may_run("todo", "notify-send").is_err());
+        assert!(capabilities.check_may_run("todo", "notify-send").is_err());
 
-        // the defaults are written, so the user sees what can be allowed
-        let mut written = None;
+        let mut default_written_for_the_user = None;
         builder
             .group("plugin_host", |builder| {
                 builder.group("todo", |builder| {
-                    written = builder.get::<toml::Value>("network");
+                    default_written_for_the_user = builder.get::<toml::Value>("network");
                     Ok(())
                 })
             })
             .unwrap();
-        assert_eq!(written, Some(toml::Value::Boolean(false)));
+        assert_eq!(default_written_for_the_user, Some(toml::Value::Boolean(false)));
     }
 
     #[test]
@@ -176,12 +168,11 @@ mod tests {
         let capabilities = Capabilities::configure(&mut builder, "todo").unwrap();
         assert!(capabilities.network);
         assert_eq!(capabilities.read_dirs, vec!["/etc".to_string()]);
-        assert!(capabilities.may_run("todo", "notify-send").is_ok());
-        let error = capabilities.may_run("todo", "rm").unwrap_err();
+        assert!(capabilities.check_may_run("todo", "notify-send").is_ok());
+        let error = capabilities.check_may_run("todo", "rm").unwrap_err();
         assert!(error.contains("spawn = [\"rm\"]"), "{error}");
-        // another plugin doesn't get it
         let other = Capabilities::configure(&mut builder, "other").unwrap();
-        assert!(other.may_run("other", "notify-send").is_err());
+        assert!(other.check_may_run("other", "notify-send").is_err());
     }
 
     #[test]
@@ -206,6 +197,6 @@ mod tests {
             spawn: vec!["*".into()],
             ..Default::default()
         };
-        assert!(capabilities.may_run("x", "anything").is_ok());
+        assert!(capabilities.check_may_run("x", "anything").is_ok());
     }
 }

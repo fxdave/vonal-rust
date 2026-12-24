@@ -19,6 +19,7 @@ import type * as Plugin from "vonal:plugin/plugin@0.1.0";
 type Color = ui.Color;
 type Point = ui.Point;
 type Shape = ui.Shape;
+type CanvasInput = ui.CanvasInput;
 
 /** Hue in degrees, saturation and value from 0 to 1 */
 interface Hsv {
@@ -68,8 +69,7 @@ export const plugin: typeof Plugin = {
     }
 
     const rgb = toRgb(state.color);
-    // a part of a name, like "te": the names it can be
-    const names = typed && !parse(typed) ? Object.keys(NAMES).filter((name) => name.startsWith(typed.toLowerCase())) : [];
+    const names = typed && !parse(typed) ? namesStartingWith(typed) : [];
     if (names.length > 0) {
       ui.sectionTitle("Named colors");
       for (const name of names) {
@@ -111,7 +111,7 @@ export const plugin: typeof Plugin = {
     const format = ui.select(FORMATS, state.format);
     if (format !== undefined) state.format = format;
 
-    const formatted = format_(rgb, state.color, state.format);
+    const formatted = formatColor(rgb, state.color, state.format);
     ui.row();
     if (ui.accentAction(`Copy ${formatted}`)) {
       host.copy(formatted);
@@ -139,6 +139,14 @@ function reply(exitCode: number, stdout: string, stderr = "") {
   client.reply({ stdout, stderr, exitCode });
 }
 
+function letUserPickAColor(format: number) {
+  state.format = format;
+  state.picking = true;
+  query.set(state.prefix);
+  query.moveCursorToEnd();
+  host.showWindow();
+}
+
 export const command: typeof Command = {
   name() {
     return "color";
@@ -155,7 +163,7 @@ export const command: typeof Command = {
         format = FORMATS.findIndex((f) => f.toLowerCase() === name);
         if (format < 0) return reply(2, "", `vonalc color: the format is hex, rgb or hsl\n`);
       } else if (arg === "-") {
-        // `run` is called again with it
+        // vonal calls `run` again with it
         if (stdin === undefined) return client.askForStdin();
         colors.push(...stdin.split("\n").map((line) => line.trim()).filter((line) => line));
       } else {
@@ -163,19 +171,13 @@ export const command: typeof Command = {
       }
     }
     if (colors.length === 0 && !args.includes("-")) {
-      // the picker, where the user copies a color
-      state.format = format;
-      state.picking = true;
-      query.set(state.prefix);
-      query.moveCursorToEnd();
-      host.showWindow();
-      return;
+      return letUserPickAColor(format);
     }
     let out = "";
     for (const text of colors) {
       const rgb = parse(text);
       if (!rgb) return reply(2, out, `vonalc color: "${text}" isn't a color\n`);
-      out += format_(rgb, toHsv(rgb), format) + "\n";
+      out += formatColor(rgb, toHsv(rgb), format) + "\n";
     }
     reply(0, out);
   },
@@ -188,14 +190,23 @@ export const command: typeof Command = {
   },
 };
 
-/** The saturation-value square, the hue strip and a swatch */
+interface Layout {
+  squareWidth: number;
+  hueX: number;
+  swatchX: number;
+}
+
 function picker() {
   const input = ui.canvas(0, HEIGHT);
   const squareWidth = Math.max(40, input.size.x - HUE_WIDTH - SWATCH_WIDTH - 2 * GAP);
   const hueX = squareWidth + GAP;
-  const swatchX = hueX + HUE_WIDTH + GAP;
+  const layout = { squareWidth, hueX, swatchX: hueX + HUE_WIDTH + GAP };
+  changeColorWithPointer(input, layout);
+  ui.draw([...squareAndHueStrip(layout), ...markersOfColor(layout), ...swatchWithValues(layout)]);
+}
 
-  // the pointer: a drag keeps to the part where it started
+/** A drag stays in the part where it started */
+function changeColorWithPointer(input: CanvasInput, { squareWidth, hueX }: Layout) {
   const at = input.hover;
   if (at && (input.dragStarted || input.clicked)) {
     state.dragging = at.x < squareWidth ? "square" : at.x >= hueX && at.x < hueX + HUE_WIDTH ? "hue" : undefined;
@@ -209,12 +220,14 @@ function picker() {
     }
   }
   if (input.dragStopped || input.clicked) state.dragging = undefined;
-  // scrolling turns the hue
-  if (at && input.scroll.y !== 0) {
+  const isScrolled = input.scroll.y !== 0;
+  if (at && isScrolled) {
     state.color.h = (state.color.h - input.scroll.y / 4 + 360) % 360;
   }
   if (input.doubleClicked) state.color = { h: 210, s: 0.72, v: 0.82 };
+}
 
+function squareAndHueStrip({ squareWidth, hueX }: Layout): Shape[] {
   const shapes: Shape[] = [];
   const cellW = squareWidth / CELLS_X;
   const cellH = HEIGHT / CELLS_Y;
@@ -229,8 +242,11 @@ function picker() {
     const fill = toRgb({ h: (i / steps) * 360, s: 1, v: 1 });
     shapes.push(rect({ x: hueX, y: (i * HEIGHT) / steps }, { x: hueX + HUE_WIDTH, y: ((i + 1) * HEIGHT) / steps + 0.5 }, fill));
   }
+  return shapes;
+}
 
-  // where the color is
+function markersOfColor({ squareWidth, hueX }: Layout): Shape[] {
+  const shapes: Shape[] = [];
   const white = { r: 255, g: 255, b: 255, a: 255 };
   const black = { r: 0, g: 0, b: 0, a: 200 };
   const point = { x: state.color.s * squareWidth, y: (1 - state.color.v) * HEIGHT };
@@ -241,8 +257,11 @@ function picker() {
     tag: "rect",
     val: { min: { x: hueX - 3, y: hueY - 3 }, max: { x: hueX + HUE_WIDTH + 3, y: hueY + 3 }, rounding: 2, stroke: { width: 2, color: white } },
   });
+  return shapes;
+}
 
-  // the swatch with its values
+function swatchWithValues({ swatchX }: Layout): Shape[] {
+  const shapes: Shape[] = [];
   const rgb = toRgb(state.color);
   shapes.push({
     tag: "rect",
@@ -255,7 +274,7 @@ function picker() {
       val: { position: { x: swatchX + SWATCH_WIDTH / 2, y: HEIGHT - 36 + i * 20 }, anchor: "top", text, size: 14, color: textColor, monospace: true },
     });
   });
-  ui.draw(shapes);
+  return shapes;
 }
 
 function rect(min: Point, max: Point, fill: Color): Shape {
@@ -271,6 +290,10 @@ const NAMES: Record<string, string> = {
   yellow: "#ffff00", orange: "#ffa500", purple: "#800080", pink: "#ffc0cb", teal: "#008080",
   navy: "#000080", gray: "#808080", grey: "#808080", brown: "#a52a2a", gold: "#ffd700",
 };
+
+function namesStartingWith(text: string): string[] {
+  return Object.keys(NAMES).filter((name) => name.startsWith(text.toLowerCase()));
+}
 
 /** A color from `#rgb`, `#rrggbb`, `rgb(r, g, b)` or a name */
 function parse(text: string): Color | undefined {
@@ -318,7 +341,7 @@ function hex({ r, g, b }: Color): string {
   return "#" + [r, g, b].map((c) => c.toString(16).padStart(2, "0")).join("");
 }
 
-function format_(rgb: Color, hsv: Hsv, format: number): string {
+function formatColor(rgb: Color, hsv: Hsv, format: number): string {
   switch (format) {
     case 1:
       return `rgb(${rgb.r}, ${rgb.g}, ${rgb.b})`;

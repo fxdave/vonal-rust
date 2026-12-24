@@ -1,6 +1,3 @@
-//! Where the data of a menu comes from: stdin of `vonalc`, or a command,
-//! read as it comes by a thread
-
 use std::{
     io::Read,
     os::unix::process::CommandExt,
@@ -11,58 +8,57 @@ use std::{
     },
 };
 
+use crate::common::Caller;
+
 #[derive(Debug, PartialEq)]
 pub enum Event {
     Text(String),
-    /// The end, with why the command failed
-    End(Option<String>),
+    End { failure: Option<String> },
 }
 
-/// Wakes the window when data comes, once it's known
+/// `None` until the first frame
+type RunId = u64;
+
 pub type Waker = Arc<Mutex<Option<egui::Context>>>;
 
-pub struct Source {
-    /// The events of every run, by the number of the run
-    events: Receiver<(u64, Event)>,
-    sender: Sender<(u64, Event)>,
+pub struct DataStream {
+    events_of_runs: Receiver<(RunId, Event)>,
+    sender: Sender<(RunId, Event)>,
     pub waker: Waker,
-    run: u64,
-    /// The process group of the running command
-    running: Option<i32>,
+    latest_run: RunId,
+    process_group: Option<i32>,
 }
 
-impl Source {
+impl DataStream {
     pub fn new() -> Self {
-        let (sender, events) = channel();
+        let (sender, events_of_runs) = channel();
         Self {
-            events,
+            events_of_runs,
             sender,
             waker: Waker::default(),
-            run: 0,
-            running: None,
+            latest_run: 0,
+            process_group: None,
         }
     }
 
-    /// Reads from `reader` until its end
-    pub fn read(&mut self, reader: impl Read + Send + 'static) {
-        self.run += 1;
-        let (run, sender, waker) = (self.run, self.sender.clone(), self.waker.clone());
+    pub fn start_reading(&mut self, reader: impl Read + Send + 'static) {
+        self.latest_run += 1;
+        let (run, sender, waker) = (self.latest_run, self.sender.clone(), self.waker.clone());
         std::thread::spawn(move || {
-            read_into(reader, run, &sender, &waker);
-            let _ = sender.send((run, Event::End(None)));
+            send_text(reader, run, &sender, &waker);
+            let _ = sender.send((run, Event::End { failure: None }));
             wake(&waker);
         });
     }
 
-    /// Runs the command with `sh -c` in `dir`, with `env` (of `vonalc`) and the
-    /// query in `$VONAL_QUERY`. The previous run is stopped, and what it still
-    /// sends is dropped.
-    pub fn run(&mut self, command: &str, query: &str, dir: Option<&str>, env: &[(String, String)]) {
-        self.stop();
-        self.run += 1;
+    /// Replaces the previous run, what it still sends is dropped
+    pub fn run_command(&mut self, command: &str, query: &str, caller: &Caller) {
+        self.stop_command();
+        self.latest_run += 1;
+        const NEW_GROUP: i32 = 0;
         let mut process = Command::new("sh");
-        if !env.is_empty() {
-            process.env_clear().envs(env.iter().cloned());
+        if !caller.env.0.is_empty() {
+            process.env_clear().envs(caller.env.0.iter().cloned());
         }
         process
             .args(["-c", command])
@@ -70,20 +66,19 @@ impl Source {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            // its own group, so the whole pipeline can be stopped
-            .process_group(0);
-        if let Some(dir) = dir {
+            .process_group(NEW_GROUP);
+        if let Some(dir) = &caller.cwd {
             process.current_dir(dir);
         }
-        let (run, sender, waker) = (self.run, self.sender.clone(), self.waker.clone());
+        let (run, sender, waker) = (self.latest_run, self.sender.clone(), self.waker.clone());
         let mut child = match process.spawn() {
             Ok(child) => child,
             Err(error) => {
-                let _ = sender.send((run, Event::End(Some(format!("couldn't run the data command: {error}")))));
+                let _ = sender.send((run, Event::End { failure: Some(format!("couldn't run the data command: {error}")) }));
                 return;
             }
         };
-        self.running = Some(child.id() as i32);
+        self.process_group = Some(child.id() as i32);
         std::thread::spawn(move || {
             let mut stderr = child.stderr.take().unwrap();
             let errors = std::thread::spawn(move || {
@@ -91,44 +86,43 @@ impl Source {
                 let _ = stderr.read_to_string(&mut text);
                 text
             });
-            read_into(child.stdout.take().unwrap(), run, &sender, &waker);
+            send_text(child.stdout.take().unwrap(), run, &sender, &waker);
             let errors = errors.join().unwrap_or_default();
             let failure = match child.wait() {
                 Ok(status) if status.success() => None,
                 Ok(status) if errors.trim().is_empty() => Some(format!("the data command failed: {status}")),
                 _ => Some(errors.trim_end().to_string()),
             };
-            let _ = sender.send((run, Event::End(failure)));
+            let _ = sender.send((run, Event::End { failure }));
             wake(&waker);
         });
     }
 
-    /// The events of the latest run
-    pub fn poll(&mut self) -> Vec<Event> {
+    pub fn take_events(&mut self) -> Vec<Event> {
         let mut events = Vec::new();
-        while let Ok((run, event)) = self.events.try_recv() {
-            if run != self.run {
+        while let Ok((run, event)) = self.events_of_runs.try_recv() {
+            if run != self.latest_run {
                 continue;
             }
-            if matches!(event, Event::End(_)) {
-                self.running = None;
+            if matches!(event, Event::End { .. }) {
+                self.process_group = None;
             }
             events.push(event);
         }
         events
     }
 
-    fn stop(&mut self) {
-        if let Some(group) = self.running.take() {
+    fn stop_command(&mut self) {
+        if let Some(group) = self.process_group.take() {
             // SAFETY: a signal to the process group which was started
             unsafe { libc::kill(-group, libc::SIGKILL) };
         }
     }
 }
 
-impl Drop for Source {
+impl Drop for DataStream {
     fn drop(&mut self) {
-        self.stop();
+        self.stop_command();
     }
 }
 
@@ -138,8 +132,8 @@ fn wake(waker: &Waker) {
     }
 }
 
-/// Sends what's read, as text. A character cut between reads waits for its end.
-fn read_into(mut reader: impl Read, run: u64, sender: &Sender<(u64, Event)>, waker: &Waker) {
+/// A character cut between two reads waits for its end
+fn send_text(mut reader: impl Read, run: RunId, sender: &Sender<(RunId, Event)>, waker: &Waker) {
     let mut buffer = vec![0; 64 * 1024];
     let mut pending = Vec::new();
     while let Ok(read @ 1..) = reader.read(&mut buffer) {
@@ -164,17 +158,17 @@ fn read_into(mut reader: impl Read, run: u64, sender: &Sender<(u64, Event)>, wak
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::Env;
     use std::time::{Duration, Instant};
 
-    /// The events until the end of the latest run
-    fn until_end(source: &mut Source) -> (String, Option<String>) {
+    fn until_end(stream: &mut DataStream) -> (String, Option<String>) {
         let mut text = String::new();
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            for event in source.poll() {
+            for event in stream.take_events() {
                 match event {
                     Event::Text(part) => text.push_str(&part),
-                    Event::End(failure) => return (text, failure),
+                    Event::End { failure } => return (text, failure),
                 }
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -185,59 +179,56 @@ mod tests {
     #[test]
     fn reads_as_it_comes() {
         let (mut writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut source = Source::new();
-        source.read(reader);
+        let mut stream = DataStream::new();
+        stream.start_reading(reader);
         std::io::Write::write_all(&mut writer, "a\né".as_bytes()[..3].as_ref()).unwrap();
         std::thread::sleep(Duration::from_millis(100));
-        // the cut é waits
-        assert_eq!(source.poll(), [Event::Text("a\n".into())]);
+        assert_eq!(stream.take_events(), [Event::Text("a\n".into())]);
         std::io::Write::write_all(&mut writer, &"é".as_bytes()[1..]).unwrap();
         drop(writer);
-        assert_eq!(until_end(&mut source), ("é".into(), None));
+        assert_eq!(until_end(&mut stream), ("é".into(), None));
     }
 
     #[test]
     fn the_query_is_in_the_environment_only() {
-        let mut source = Source::new();
+        let mut stream = DataStream::new();
         let query = "$(touch /tmp/vonal-injected) `id` \"'; echo no";
-        source.run("printf '%s' \"$VONAL_QUERY\"", query, None, &[]);
-        assert_eq!(until_end(&mut source), (query.to_string(), None));
+        stream.run_command("printf '%s' \"$VONAL_QUERY\"", query, &Caller::default());
+        assert_eq!(until_end(&mut stream), (query.to_string(), None));
         assert!(!std::path::Path::new("/tmp/vonal-injected").exists());
-        source.run("pwd", "", Some("/"), &[]);
-        assert_eq!(until_end(&mut source).0, "/\n");
-        // the environment of `vonalc`, instead of the daemon's
+        stream.run_command("pwd", "", &Caller { cwd: Some("/".into()), ..Default::default() });
+        assert_eq!(until_end(&mut stream).0, "/\n");
         let path = std::env::var("PATH").unwrap();
-        let env = [("VONAL_TEST_CALLER".to_string(), "from vonalc".to_string()), ("PATH".to_string(), path)];
-        source.run("echo \"$VONAL_TEST_CALLER|$VONAL_QUERY|${HOME-none}\"", "q", None, &env);
-        assert_eq!(until_end(&mut source).0, "from vonalc|q|none\n");
+        let env = vec![("VONAL_TEST_CALLER".to_string(), "from vonalc".to_string()), ("PATH".to_string(), path)];
+        let caller = Caller { env: Env(env), ..Default::default() };
+        stream.run_command("echo \"$VONAL_TEST_CALLER|$VONAL_QUERY|${HOME-none}\"", "q", &caller);
+        assert_eq!(until_end(&mut stream).0, "from vonalc|q|none\n");
     }
 
     #[test]
     fn a_new_run_stops_the_old_one() {
-        let mut source = Source::new();
-        source.run("echo old; sleep 5; echo late", "", None, &[]);
+        let mut stream = DataStream::new();
+        stream.run_command("echo old; sleep 5; echo late", "", &Caller::default());
         std::thread::sleep(Duration::from_millis(200));
-        let group = source.running.unwrap();
-        source.run("echo \"new $VONAL_QUERY\"", "b", None, &[]);
-        // what the old run sent is dropped
-        assert_eq!(until_end(&mut source), ("new b\n".into(), None));
+        let group = stream.process_group.unwrap();
+        stream.run_command("echo \"new $VONAL_QUERY\"", "b", &Caller::default());
+        assert_eq!(until_end(&mut stream), ("new b\n".into(), None));
         std::thread::sleep(Duration::from_millis(100));
         // SAFETY: only asks whether the group exists
         assert_ne!(unsafe { libc::kill(-group, 0) }, 0, "the old run is still running");
-        // stopped with the menu too
-        source.run("sleep 5", "", None, &[]);
-        let group = source.running.unwrap();
-        drop(source);
+        stream.run_command("sleep 5", "", &Caller::default());
+        let group = stream.process_group.unwrap();
+        drop(stream);
         std::thread::sleep(Duration::from_millis(100));
         assert_ne!(unsafe { libc::kill(-group, 0) }, 0);
     }
 
     #[test]
     fn a_failing_command_tells_why() {
-        let mut source = Source::new();
-        source.run("echo partial; echo 'no such thing' >&2; exit 3", "", None, &[]);
-        assert_eq!(until_end(&mut source), ("partial\n".into(), Some("no such thing".into())));
-        source.run("exit 4", "", None, &[]);
-        assert!(until_end(&mut source).1.unwrap().contains("4"));
+        let mut stream = DataStream::new();
+        stream.run_command("echo partial; echo 'no such thing' >&2; exit 3", "", &Caller::default());
+        assert_eq!(until_end(&mut stream), ("partial\n".into(), Some("no such thing".into())));
+        stream.run_command("exit 4", "", &Caller::default());
+        assert!(until_end(&mut stream).1.unwrap().contains("4"));
     }
 }

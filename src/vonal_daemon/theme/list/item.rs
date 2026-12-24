@@ -12,27 +12,25 @@
 //! });
 //! ```
 
-use egui::{
-    pos2, vec2, Color32, CursorIcon, Rect, RichText, Rounding, Sense, Shape, Stroke, TextStyle,
-    Ui,
+use egui::{pos2, vec2, Color32, CursorIcon, RichText, Sense, TextStyle, Ui};
+
+use super::{
+    controls::{paint_check_box, CHECK_BOX_SIZE},
+    ListUi, RowUi, RowUiAction,
 };
 
-use super::{ListUi, RowUi, RowUiAction};
-
-/// How an item stands out
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Emphasis {
     #[default]
     Normal,
-    /// e.g. the current one, in blue
+    /// Like the current one
     Active,
-    /// needs attention, in red
+    /// Needs attention
     Urgent,
 }
 
 impl Emphasis {
-    /// The color of its text
-    pub fn color(self, focused: bool) -> Color32 {
+    pub fn text_color(self, focused: bool) -> Color32 {
         match (self, focused) {
             (Emphasis::Normal, false) => Color32::from_gray(200),
             (Emphasis::Normal, true) => Color32::from_gray(255),
@@ -44,7 +42,6 @@ impl Emphasis {
     }
 }
 
-/// The title of a part of a list, like "Formula"
 pub fn section_title(ui: &mut Ui, title: &str) {
     ui.label(
         RichText::new(title)
@@ -55,7 +52,7 @@ pub fn section_title(ui: &mut Ui, title: &str) {
 }
 
 impl<'a> ListUi<'a> {
-    /// Whether the `index`th row is shown, when only some fit
+    /// False when it's out of the limit of the list
     pub fn is_row_visible(&self, index: i32) -> bool {
         match self.length {
             Some(length) => {
@@ -66,44 +63,37 @@ impl<'a> ListUi<'a> {
         }
     }
 
-    /// The index of the next row
     pub fn next_row(&self) -> i32 {
         self.count
     }
 }
 
 impl<'a> RowUi<'a> {
-    /// The item of a row, like `primary_action` in the color of the
-    /// emphasis. Its text starts where other rows' first label starts, so
-    /// it's for the start of a row.
+    /// For the start of a row: it has no padding before its text
     pub fn item_action(&mut self, name: &str, emphasis: Emphasis) -> RowUiAction {
         let focused = self.focused && self.focused_col == self.col;
         self.col += 1;
         let activated = self
             .ui
             .scope(|ui| {
-                let padding = ui.spacing().button_padding.x;
+                let padding_after = ui.spacing().button_padding.x;
                 ui.spacing_mut().button_padding.x = 0.0;
-                ui.visuals_mut().override_text_color = Some(emphasis.color(focused));
+                ui.visuals_mut().override_text_color = Some(emphasis.text_color(focused));
                 let button = egui::Button::new(name).fill(Color32::TRANSPARENT);
                 let clicked = ui.add(button).clicked();
-                // the room of the padding after it
-                ui.add_space(padding);
+                ui.add_space(padding_after);
                 clicked || (focused && self.enter_pressed)
             })
             .inner;
         RowUiAction { activated, pointed: focused }
     }
 
-    /// Dim text after the item, which tells more about it
     pub fn hint(&mut self, text: &str) {
         self.ui.colored_label(Color32::from_gray(120), text);
     }
 
-    /// An item with a check box before it, which is checked or not. Like
-    /// `item_action`, it's for the start of a row.
+    /// For the start of a row, like `item_action`
     pub fn check_action(&mut self, name: &str, checked: bool, emphasis: Emphasis) -> RowUiAction {
-        const BOX: f32 = 12.0;
         const GAP: f32 = 7.0;
         let focused = self.focused && self.focused_col == self.col;
         self.col += 1;
@@ -112,36 +102,19 @@ impl<'a> RowUi<'a> {
         let font = TextStyle::Button.resolve(ui.style());
         let galley = ui
             .painter()
-            .layout_no_wrap(name.to_string(), font, emphasis.color(focused));
+            .layout_no_wrap(name.to_string(), font, emphasis.text_color(focused));
         let size = vec2(
-            BOX + GAP + galley.size().x + padding.x,
+            CHECK_BOX_SIZE + GAP + galley.size().x + padding.x,
             (galley.size().y + 2.0 * padding.y).max(ui.spacing().interact_size.y),
         );
         let (rect, response) = ui.allocate_exact_size(size, Sense::click());
         let response = response.on_hover_cursor(CursorIcon::PointingHand);
         let active = focused || response.hovered();
-        let check = Rect::from_center_size(
-            pos2(rect.left() + BOX / 2.0, rect.center().y),
-            vec2(BOX, BOX),
-        );
-        let painter = ui.painter();
-        if checked {
-            painter.rect_filled(check, Rounding::same(3.0), Color32::from_rgb(64, 132, 214));
-            let at = |x: f32, y: f32| check.left_top() + vec2(x, y) * BOX;
-            painter.add(Shape::line(
-                vec![at(0.22, 0.52), at(0.42, 0.72), at(0.78, 0.3)],
-                Stroke::new(1.8_f32, Color32::WHITE),
-            ));
-        } else {
-            let gray = if active { 170 } else { 120 };
-            painter.rect_stroke(
-                check,
-                Rounding::same(3.0),
-                Stroke::new(1.0_f32, Color32::from_gray(gray)),
-            );
-        }
-        let text_at = pos2(check.right() + GAP, rect.center().y - galley.size().y / 2.0);
-        painter.galley(text_at, galley);
+        let check_box_center = pos2(rect.left() + CHECK_BOX_SIZE / 2.0, rect.center().y);
+        let border_color = Color32::from_gray(if active { 170 } else { 120 });
+        paint_check_box(ui, check_box_center, checked, border_color);
+        let text_at = pos2(rect.left() + CHECK_BOX_SIZE + GAP, rect.center().y - galley.size().y / 2.0);
+        ui.painter().galley(text_at, galley);
         RowUiAction {
             activated: response.clicked() || (focused && self.enter_pressed),
             pointed: focused || response.hovered(),

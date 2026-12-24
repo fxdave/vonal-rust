@@ -18,73 +18,38 @@ wit_bindgen::generate!({
 
 use exports::vonal::plugin::{command, plugin::Guest};
 use vonal::plugin::{
-    client::{self, Output},
+    client,
     config::{self, Value},
     host, query,
-    types::{Color, Point},
-    ui::{self, Anchor, CanvasInput, CircleShape, LineShape, PathShape, Shape, Stroke, TextShape, Toggle},
+    ui::{self, CanvasInput, Toggle},
 };
 
-mod expr;
 use expr::Expr;
+use number::shorten;
+use shapes::{style, ERROR, PIN, TEXT};
+use view::View;
+use vonalc_command::{reply, EXIT_CANCELLED};
 
-const CURVE: Color = rgb(100, 180, 255);
-const PIN: Color = rgb(255, 140, 90);
-const AXIS: Color = Color { r: 255, g: 255, b: 255, a: 90 };
-const GRID: Color = Color { r: 255, g: 255, b: 255, a: 18 };
-const TEXT: Color = rgb(150, 150, 150);
-const ERROR: Color = rgb(255, 120, 100);
-
-const fn rgb(r: u8, g: u8, b: u8) -> Color {
-    Color { r, g, b, a: 255 }
-}
-
-/// What the canvas shows: its middle, and how much a point is
-#[derive(Clone, Copy, PartialEq)]
-struct View {
-    center: (f64, f64),
-    units_per_point: f64,
-}
-
-impl View {
-    /// x from -10 to 10 on a canvas of `width` points
-    fn home(width: f32) -> Self {
-        Self {
-            center: (0.0, 0.0),
-            units_per_point: 20.0 / width.max(1.0) as f64,
-        }
-    }
-
-    fn to_screen(&self, size: Point, (x, y): (f64, f64)) -> Point {
-        Point {
-            x: ((x - self.center.0) / self.units_per_point) as f32 + size.x / 2.0,
-            y: size.y / 2.0 - ((y - self.center.1) / self.units_per_point) as f32,
-        }
-    }
-
-    fn to_world(&self, size: Point, at: Point) -> (f64, f64) {
-        (
-            self.center.0 + (at.x - size.x / 2.0) as f64 * self.units_per_point,
-            self.center.1 - (at.y - size.y / 2.0) as f64 * self.units_per_point,
-        )
-    }
-}
+mod drawing;
+mod expr;
+mod number;
+mod shapes;
+mod view;
+mod vonalc_command;
 
 struct Plot {
     prefix: String,
     height: f32,
-    /// The formula on the canvas, and what it is
     formula: String,
     expr: Result<Expr, String>,
-    /// None until the canvas' size is known
+    /// `None` until the size of the canvas is known
     view: Option<View>,
-    grid: bool,
-    crosshair: bool,
-    thick: bool,
+    has_grid: bool,
+    has_crosshair: bool,
+    is_thick: bool,
     pinned: Option<(f64, f64)>,
     notice: Option<String>,
-    /// A `vonalc plot` waits for the point the user clicks
-    picking: bool,
+    is_picking_for_command: bool,
 }
 
 thread_local! {
@@ -94,12 +59,12 @@ thread_local! {
         formula: String::new(),
         expr: Err(String::new()),
         view: None,
-        grid: true,
-        crosshair: true,
-        thick: false,
+        has_grid: true,
+        has_crosshair: true,
+        is_thick: false,
         pinned: None,
         notice: None,
-        picking: false,
+        is_picking_for_command: false,
     });
 }
 
@@ -131,12 +96,12 @@ impl command::Guest for Component {
     }
 
     fn run(args: Vec<String>, stdin: Option<String>) {
-        PLOT.with_borrow_mut(|plot| plot.command(args, stdin));
+        PLOT.with_borrow_mut(|plot| plot.run_command(args, stdin));
     }
 
     fn window_hidden() {
         PLOT.with_borrow_mut(|plot| {
-            if std::mem::take(&mut plot.picking) {
+            if std::mem::take(&mut plot.is_picking_for_command) {
                 reply(EXIT_CANCELLED, "", "");
             }
         });
@@ -145,69 +110,7 @@ impl command::Guest for Component {
 
 export!(Component);
 
-const USAGE: &str = "Usage: vonalc plot FORMULA [X ...]
-Prints the value of FORMULA at each X, one per line. With - as X, the x
-values are read from stdin, one per line.
-Without X, it shows the plot, and prints the point the user clicks: x and y.
-Exit status: 0 done, 1 cancelled (the window was hidden), 2 error.
-";
-const EXIT_CANCELLED: u8 = 1;
-const EXIT_ERROR: u8 = 2;
-
-fn reply(exit_code: u8, stdout: &str, stderr: &str) {
-    client::reply(&Output {
-        stdout: stdout.into(),
-        stderr: stderr.into(),
-        exit_code,
-    });
-}
-
-/// The values of `expr` at the x values of `args`, a line each
-fn values(expr: &Expr, args: &[String], stdin: Option<&str>) -> Result<String, String> {
-    let mut out = String::new();
-    for arg in args {
-        let xs: Vec<&str> = match arg.as_str() {
-            "-" => stdin.unwrap_or_default().lines().filter(|l| !l.trim().is_empty()).collect(),
-            arg => vec![arg],
-        };
-        for x in xs {
-            let x: f64 = x.trim().parse().map_err(|_| format!("\"{x}\" isn't a number"))?;
-            out.push_str(&format!("{}\n", expr.eval(x)));
-        }
-    }
-    Ok(out)
-}
-
 impl Plot {
-    /// `vonalc plot FORMULA [X ...]`
-    fn command(&mut self, args: Vec<String>, stdin: Option<String>) {
-        let Some((formula, xs)) = args.split_first() else {
-            return reply(EXIT_ERROR, "", USAGE);
-        };
-        if formula == "--help" || formula == "-h" {
-            return reply(0, USAGE, "");
-        }
-        let expr = match expr::parse(formula) {
-            Ok(expr) => expr,
-            Err(error) => return reply(EXIT_ERROR, "", &format!("vonalc plot: {error}\n")),
-        };
-        if xs.iter().any(|x| x == "-") && stdin.is_none() {
-            // `run` is called again with it
-            return client::ask_for_stdin();
-        }
-        if !xs.is_empty() {
-            return match values(&expr, xs, stdin.as_deref()) {
-                Ok(values) => reply(0, &values, ""),
-                Err(error) => reply(EXIT_ERROR, "", &format!("vonalc plot: {error}\n")),
-            };
-        }
-        // the plot, where the user clicks a point
-        query::set(&format!("{}{formula}", self.prefix));
-        query::move_cursor_to_end();
-        host::show_window();
-        self.picking = true;
-    }
-
     fn search(&mut self) {
         let query = query::get();
         let Some(formula) = query.strip_prefix(&self.prefix) else {
@@ -224,7 +127,6 @@ impl Plot {
             self.expr = expr::parse(formula);
             self.pinned = None;
             self.notice = None;
-            // the view stays, so the formula can be edited while it's looked at
         }
         let expr = match &self.expr {
             Ok(expr) => expr.clone(),
@@ -235,48 +137,51 @@ impl Plot {
             }
         };
 
-        // a page, not a list of results: nothing is focused at first
         ui::start_unselected();
-        // e.g. the script was stopped
-        if self.picking && !client::waiting() {
-            self.picking = false;
-        }
-        if self.picking {
+        self.is_picking_for_command &= client::waiting();
+        if self.is_picking_for_command {
             ui::passive_row();
             ui::styled_label("Click a point to give it to vonalc", style(PIN));
         }
         ui::passive_row();
         let input = ui::canvas(0.0, self.height);
-        self.handle(&input, &expr);
+        self.move_view_and_pin(&input, &expr);
         self.draw(&input, &expr);
 
+        self.show_settings();
+        self.show_actions(input.size.x);
+    }
+
+    fn show_settings(&mut self) {
         ui::section_title("View");
         ui::row();
         ui::setting_label("Show");
         let toggles = [
-            Toggle { name: "Grid".into(), on: self.grid },
-            Toggle { name: "Crosshair".into(), on: self.crosshair },
+            Toggle { name: "Grid".into(), on: self.has_grid },
+            Toggle { name: "Crosshair".into(), on: self.has_crosshair },
         ];
         match ui::toggles(&toggles) {
-            Some(0) => self.grid = !self.grid,
-            Some(1) => self.crosshair = !self.crosshair,
+            Some(0) => self.has_grid = !self.has_grid,
+            Some(1) => self.has_crosshair = !self.has_crosshair,
             _ => {}
         }
         ui::row();
         ui::setting_label("Line");
-        if let Some(selected) = ui::select(&["Thin".into(), "Thick".into()], self.thick as u32) {
-            self.thick = selected == 1;
+        if let Some(selected) = ui::select(&["Thin".into(), "Thick".into()], self.is_thick as u32) {
+            self.is_thick = selected == 1;
         }
+    }
 
+    fn show_actions(&mut self, canvas_width: f32) {
         ui::row();
         if let Some((x, y)) = self.pinned {
-            if ui::accent_action(&format!("Copy ({}, {})", short(x), short(y))) {
+            if ui::accent_action(&format!("Copy ({}, {})", shorten(x), shorten(y))) {
                 host::copy(&format!("{x}, {y}"));
                 self.notice = Some("Copied".into());
             }
         }
         if ui::secondary_action("Reset view") {
-            self.view = Some(View::home(input.size.x));
+            self.view = Some(View::home(canvas_width));
         }
         if let Some(notice) = &self.notice {
             ui::label(notice);
@@ -288,8 +193,7 @@ impl Plot {
         );
     }
 
-    /// Moves and zooms the view, pins points
-    fn handle(&mut self, input: &CanvasInput, expr: &Expr) {
+    fn move_view_and_pin(&mut self, input: &CanvasInput, expr: &Expr) {
         let size = input.size;
         let view = self.view.get_or_insert_with(|| View::home(size.x));
         if input.double_clicked {
@@ -297,208 +201,23 @@ impl Plot {
             return;
         }
         if input.dragging {
-            view.center.0 -= input.drag_delta.x as f64 * view.units_per_point;
-            view.center.1 += input.drag_delta.y as f64 * view.units_per_point;
+            view.drag(input.drag_delta);
         }
-        // scrolling up zooms in, around the pointer
-        let factor = input.zoom as f64 * (input.scroll.y as f64 * 0.003).exp();
+        let zoom_of_scrolling = (input.scroll.y as f64 * 0.003).exp();
+        let factor = input.zoom as f64 * zoom_of_scrolling;
         if let (Some(at), true) = (input.hover, factor != 1.0) {
-            let before = view.to_world(size, at);
-            view.units_per_point = (view.units_per_point / factor).clamp(1e-9, 1e9);
-            let after = view.to_world(size, at);
-            view.center.0 += before.0 - after.0;
-            view.center.1 += before.1 - after.1;
+            view.zoom_around(size, at, factor);
         }
         if let (true, Some(at)) = (input.clicked, input.hover) {
             let x = view.to_world(size, at).0;
             let y = expr.eval(x);
             self.pinned = y.is_finite().then_some((x, y));
             self.notice = None;
-            // the answer of `vonalc plot FORMULA`
-            if let (true, Some((x, y))) = (self.picking, self.pinned) {
-                self.picking = false;
+            if let (true, Some((x, y))) = (self.is_picking_for_command, self.pinned) {
+                self.is_picking_for_command = false;
                 reply(0, &format!("{x}\t{y}\n"), "");
                 host::hide_window();
             }
         }
-    }
-
-    fn draw(&self, input: &CanvasInput, expr: &Expr) {
-        let Some(view) = self.view else {
-            return;
-        };
-        let size = input.size;
-        let mut shapes = Vec::new();
-        let (left, top) = view.to_world(size, Point { x: 0.0, y: 0.0 });
-        let (right, bottom) = view.to_world(size, size);
-
-        // the grid, and the numbers of its lines on the axes
-        let step = nice_step(70.0 * view.units_per_point);
-        let origin = view.to_screen(size, (0.0, 0.0));
-        let label_y = origin.y.clamp(2.0, size.y - 16.0);
-        let label_x = origin.x.clamp(2.0, size.x - 40.0);
-        for i in (left / step).ceil() as i64..=(right / step).floor() as i64 {
-            let x = i as f64 * step;
-            let at = view.to_screen(size, (x, 0.0)).x;
-            if self.grid {
-                shapes.push(line((at, 0.0), (at, size.y), 1.0, GRID));
-            }
-            if i != 0 {
-                shapes.push(text((at + 3.0, label_y + 2.0), &short(x), Anchor::TopLeft));
-            }
-        }
-        for i in (bottom / step).ceil() as i64..=(top / step).floor() as i64 {
-            let y = i as f64 * step;
-            let at = view.to_screen(size, (0.0, y)).y;
-            if self.grid {
-                shapes.push(line((0.0, at), (size.x, at), 1.0, GRID));
-            }
-            if i != 0 {
-                shapes.push(text((label_x + 3.0, at - 2.0), &short(y), Anchor::BottomLeft));
-            }
-        }
-        shapes.push(line((0.0, origin.y), (size.x, origin.y), 1.0, AXIS));
-        shapes.push(line((origin.x, 0.0), (origin.x, size.y), 1.0, AXIS));
-
-        // the curve: a path for each part, broken where it's undefined or jumps
-        let width = if self.thick { 3.5 } else { 2.0 };
-        let mut part: Vec<Point> = Vec::new();
-        for column in 0..=size.x as i32 {
-            let x = view.to_world(size, Point { x: column as f32, y: 0.0 }).0;
-            let at = view.to_screen(size, (x, expr.eval(x)));
-            let jumps = part.last().is_some_and(|last| (last.y - at.y).abs() > size.y * 2.0);
-            if !at.y.is_finite() || at.y.abs() > 1e5 || jumps {
-                shapes.extend(path(std::mem::take(&mut part), width));
-            }
-            if at.y.is_finite() && at.y.abs() <= 1e5 {
-                part.push(at);
-            }
-        }
-        shapes.extend(path(part, width));
-
-        // where the pointer is
-        if let (true, Some(hover)) = (self.crosshair, input.hover) {
-            let x = view.to_world(size, hover).0;
-            let y = expr.eval(x);
-            shapes.push(line((hover.x, 0.0), (hover.x, size.y), 1.0, AXIS));
-            let at = view.to_screen(size, (x, y));
-            if y.is_finite() {
-                shapes.push(dot(at, 4.0, CURVE));
-            }
-            shapes.push(text((8.0, 6.0), &format!("x = {}   y = {}", short(x), short(y)), Anchor::TopLeft));
-        }
-        if let Some(point) = self.pinned {
-            shapes.push(dot(view.to_screen(size, point), 5.0, PIN));
-        }
-        ui::draw(&shapes);
-    }
-}
-
-/// 1, 2 or 5 times a power of 10, at least `min`
-fn nice_step(min: f64) -> f64 {
-    let magnitude = 10f64.powf(min.log10().floor());
-    [1.0, 2.0, 5.0, 10.0]
-        .iter()
-        .map(|m| m * magnitude)
-        .find(|step| *step >= min)
-        .unwrap_or(10.0 * magnitude)
-}
-
-/// A number with a few digits, like 0.25 or 1.5e-7
-fn short(value: f64) -> String {
-    if value == 0.0 || (1e-4..1e6).contains(&value.abs()) {
-        let text = format!("{value:.4}");
-        let text = text.trim_end_matches('0').trim_end_matches('.');
-        if text == "-0" { "0".into() } else { text.into() }
-    } else {
-        format!("{value:.2e}")
-    }
-}
-
-fn style(color: Color) -> ui::TextStyle {
-    ui::TextStyle {
-        size: None,
-        color: Some(color),
-        monospace: false,
-        strong: false,
-        wrap: true,
-    }
-}
-
-fn line(from: (f32, f32), to: (f32, f32), width: f32, color: Color) -> Shape {
-    Shape::Line(LineShape {
-        from: Point { x: from.0, y: from.1 },
-        to: Point { x: to.0, y: to.1 },
-        stroke: Stroke { width, color },
-    })
-}
-
-fn path(points: Vec<Point>, width: f32) -> Option<Shape> {
-    (points.len() >= 2).then(|| {
-        Shape::Path(PathShape {
-            points,
-            stroke: Stroke { width, color: CURVE },
-            closed: false,
-        })
-    })
-}
-
-fn dot(center: Point, radius: f32, color: Color) -> Shape {
-    Shape::Circle(CircleShape {
-        center,
-        radius,
-        fill: Some(color),
-        stroke: Some(Stroke { width: 1.5, color: rgb(10, 12, 16) }),
-    })
-}
-
-fn text(at: (f32, f32), text: &str, anchor: Anchor) -> Shape {
-    Shape::Text(TextShape {
-        position: Point { x: at.0, y: at.1 },
-        anchor,
-        text: text.into(),
-        size: 12.0,
-        color: TEXT,
-        monospace: false,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn steps_are_nice() {
-        assert_eq!(nice_step(0.7), 1.0);
-        assert_eq!(nice_step(1.3), 2.0);
-        assert_eq!(nice_step(3.0), 5.0);
-        assert_eq!(nice_step(7.0), 10.0);
-        assert_eq!(nice_step(0.03), 0.05);
-    }
-
-    #[test]
-    fn numbers_are_short() {
-        assert_eq!(short(0.25), "0.25");
-        assert_eq!(short(2.0), "2");
-        assert_eq!(short(-0.0), "0");
-        assert_eq!(short(1.0 / 3.0), "0.3333");
-        assert_eq!(short(1.5e-7), "1.50e-7");
-    }
-
-    #[test]
-    fn the_view_converts_both_ways() {
-        let view = View { center: (1.0, 2.0), units_per_point: 0.5 };
-        let size = Point { x: 100.0, y: 50.0 };
-        let at = view.to_screen(size, (3.0, 1.0));
-        assert_eq!((at.x, at.y), (54.0, 27.0));
-        assert_eq!(view.to_world(size, at), (3.0, 1.0));
-    }
-
-    #[test]
-    fn values_of_arguments_and_stdin() {
-        let expr = expr::parse("x^2").unwrap();
-        let args = ["2".to_string(), "-".to_string()];
-        assert_eq!(values(&expr, &args, Some("3\n\n0.5\n")).unwrap(), "4\n9\n0.25\n");
-        assert!(values(&expr, &["a".to_string()], None).unwrap_err().contains("\"a\""));
     }
 }

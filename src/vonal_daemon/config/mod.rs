@@ -63,6 +63,11 @@ impl ConfigBuilder {
         self.config.insert(name.to_string(), value.to_config());
     }
 
+    #[cfg(all(test, feature = "plugin_host"))]
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.config.keys()
+    }
+
     pub fn remove<T: FromConfig>(&mut self, name: &str) -> Option<T> {
         self.config
             .remove(name)

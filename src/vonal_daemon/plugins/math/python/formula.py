@@ -1,11 +1,5 @@
-# Writes a python expression as LaTeX or Unicode math, for "Copy formula".
-# Arguments: format ("latex", "unicode" or "all") expression. Prints the result,
-# or for "all" a JSON object with both.
-#   y == 3**x               ->  y = 3^{x}                  /  y = 3ˣ
-#   x**2 + y**2 == 25       ->  x^{2} + y^{2} = 25         /  x² + y² = 25
-#   [y == x**i for i in range(1, 5)]
-#                           ->  y = x^{i},\quad i = 1, \ldots, 4  /  y = xⁱ,  i = 1, …, 4
-import ast, json, re, sys
+import ast
+import re
 
 GREEK = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota",
          "kappa", "lambda", "mu", "nu", "xi", "pi", "rho", "sigma", "tau", "upsilon",
@@ -18,11 +12,9 @@ ALIASES = {"lam": "lambda", "lamda": "lambda", "inf": "infty", "tau": "tau"}
 SUPERSCRIPT = dict(zip("0123456789+-−=()abcdefghijklmnoprstuvwxyzABDEGHIJKLMNOPRTUVWαβγδεθιφχ.",
                        "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻⁼⁽⁾ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻᴬᴮᴰᴱᴳᴴᴵᴶᴷᴸᴹᴺᴼᴾᴿᵀᵁⱽᵂᵅᵝᵞᵟᵋᶿᶥᵠᵡ·"))
 SUBSCRIPT = dict(zip("0123456789+-−=()aehijklmnoprstuvx", "₀₁₂₃₄₅₆₇₈₉₊₋₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ"))
-# vonal draws text with fonts which only have these: digits
-PLAIN_SCRIPT = set("0123456789")
+DIGITS = set("0123456789")
 
-# python function: (latex, unicode)
-FUNCTIONS = {
+LATEX_AND_UNICODE_FUNCTIONS = {
     "sin": ("\\sin", "sin"), "cos": ("\\cos", "cos"), "tan": ("\\tan", "tan"),
     "asin": ("\\arcsin", "arcsin"), "acos": ("\\arccos", "arccos"), "atan": ("\\arctan", "arctan"),
     "sinh": ("\\sinh", "sinh"), "cosh": ("\\cosh", "cosh"), "tanh": ("\\tanh", "tanh"),
@@ -33,29 +25,26 @@ FUNCTIONS = {
     "sec": ("\\sec", "sec"), "csc": ("\\csc", "csc"), "cot": ("\\cot", "cot"),
 }
 
-# how strongly things bind, higher is tighter
+# precedences, higher binds tighter
 COMPARE, OR, AND, NOT, ADD, MUL, UNARY, POW, ATOM = range(9)
 
-
-# modules whose names are left out: math.pi is pi
-MODULES = {"math", "cmath", "np", "numpy", "statistics", "random", "fractions", "decimal"}
+MODULES_LEFT_OUT = {"math", "cmath", "np", "numpy", "statistics", "random", "fractions", "decimal"}
 
 
 def is_module(node):
-    return isinstance(node, ast.Name) and node.id in MODULES
+    return isinstance(node, ast.Name) and node.id in MODULES_LEFT_OUT
 
 
 class Writer:
-    def __init__(self, latex, plain=False):
+    def __init__(self, latex, only_digit_scripts=False):
         self.latex = latex
-        # only superscripts and subscripts of PLAIN_SCRIPT, for vonal's own fonts
-        self.plain = plain
-        # some of it couldn't be written as math, and is shown as code
-        self.has_code = False
+        # vonal's own fonts have no other superscripts and subscripts
+        self.only_digit_scripts = only_digit_scripts
+        self.is_all_math = True
 
     def __call__(self, node):
         """(text, precedence)"""
-        method = getattr(self, "w_" + type(node).__name__, None)
+        method = getattr(self, "write_" + type(node).__name__, None)
         if method is None:
             return self.verbatim(ast.unparse(node)), ATOM
         return method(node)
@@ -71,11 +60,10 @@ class Writer:
         return f"\\left({text}\\right)" if self.latex else f"({text})"
 
     def verbatim(self, code):
-        self.has_code = True
+        self.is_all_math = False
         return f"\\texttt{{{code}}}" if self.latex else code
 
-    # atoms
-    def w_Constant(self, node):
+    def write_Constant(self, node):
         value = node.value
         if isinstance(value, bool) or value is None:
             return (f"\\text{{{value}}}" if self.latex else str(value)), ATOM
@@ -95,10 +83,10 @@ class Writer:
             return f"{mantissa}·10{self.superscript(exponent) or '^' + exponent}"
         return text
 
-    def w_Name(self, node):
+    def write_Name(self, node):
         return self.name(node.id), ATOM
 
-    def w_Attribute(self, node):
+    def write_Attribute(self, node):
         # math.pi is pi, but "a".upper is code
         if not is_module(node.value):
             return self.verbatim(ast.unparse(node)), ATOM
@@ -119,17 +107,16 @@ class Writer:
 
     def superscript(self, text):
         text = text.replace(" ", "")
-        if text and all(c in SUPERSCRIPT and (not self.plain or c in PLAIN_SCRIPT) for c in text):
+        if text and all(c in SUPERSCRIPT and (not self.only_digit_scripts or c in DIGITS) for c in text):
             return "".join(SUPERSCRIPT[c] for c in text)
         return None
 
     def subscript(self, text):
-        if text and all(c in SUBSCRIPT and (not self.plain or c in PLAIN_SCRIPT) for c in text):
+        if text and all(c in SUBSCRIPT and (not self.only_digit_scripts or c in DIGITS) for c in text):
             return "".join(SUBSCRIPT[c] for c in text)
         return None
 
-    # operators
-    def w_BinOp(self, node):
+    def write_BinOp(self, node):
         op = type(node.op).__name__
         if op == "Add":
             return f"{self.wrap(node.left, ADD)} + {self.wrap(node.right, ADD)}", ADD
@@ -192,7 +179,6 @@ class Writer:
         return left_ok and right_ok and not (is_number(left) and in_parens(left))
 
     def power(self, base, exponent):
-        # e**x is the same as exp(x)
         base_text = self.wrap(base, ATOM)
         if self.latex:
             return f"{base_text}^{{{self.text(exponent)}}}", POW
@@ -201,7 +187,7 @@ class Writer:
             return base_text + raised, POW
         return f"{base_text}^{self.wrap(exponent, ATOM)}", POW
 
-    def w_UnaryOp(self, node):
+    def write_UnaryOp(self, node):
         op = type(node.op).__name__
         if op == "USub":
             minus = "-" if self.latex else "−"
@@ -212,14 +198,14 @@ class Writer:
             return ("\\lnot " if self.latex else "¬") + self.wrap(node.operand, NOT), NOT
         return "~" + self.wrap(node.operand, UNARY), UNARY
 
-    def w_BoolOp(self, node):
+    def write_BoolOp(self, node):
         if isinstance(node.op, ast.And):
             joiner, precedence = (" \\land ", AND) if self.latex else (" ∧ ", AND)
         else:
             joiner, precedence = (" \\lor ", OR) if self.latex else (" ∨ ", OR)
         return joiner.join(self.wrap(v, precedence + 1) for v in node.values), precedence
 
-    def w_Compare(self, node):
+    def write_Compare(self, node):
         symbols = {
             "Eq": ("=", "="), "NotEq": ("\\neq", "≠"), "Lt": ("<", "<"), "LtE": ("\\leq", "≤"),
             "Gt": (">", ">"), "GtE": ("\\geq", "≥"), "In": ("\\in", "∈"), "NotIn": ("\\notin", "∉"),
@@ -232,14 +218,13 @@ class Writer:
             parts += [symbol[0] if self.latex else symbol[1], self.wrap(right, ADD)]
         return " ".join(parts), COMPARE
 
-    def w_IfExp(self, node):
+    def write_IfExp(self, node):
         body, test, orelse = self.text(node.body), self.text(node.test), self.text(node.orelse)
         if self.latex:
             return f"\\begin{{cases}} {body} & {test} \\\\ {orelse} & \\text{{otherwise}} \\end{{cases}}", ATOM
         return f"{body} if {test}, else {orelse}", COMPARE
 
-    # functions
-    def w_Call(self, node):
+    def write_Call(self, node):
         name = node.func.id if isinstance(node.func, ast.Name) else (
             node.func.attr if isinstance(node.func, ast.Attribute) and is_module(node.func.value) else None)
         args = node.args
@@ -274,16 +259,15 @@ class Writer:
                 return f"\\log_{{{base}}}{self.paren(self.text(args[0]))}", ATOM
             return f"log{self.subscript(base) or '_' + base}({self.text(args[0])})", ATOM
         arguments = ", ".join(self.text(a) for a in args)
-        if name in FUNCTIONS:
-            function = FUNCTIONS[name][0 if self.latex else 1]
+        if name in LATEX_AND_UNICODE_FUNCTIONS:
+            function = LATEX_AND_UNICODE_FUNCTIONS[name][0 if self.latex else 1]
         elif self.latex:
             function = name if len(name) == 1 else f"\\operatorname{{{name}}}"
         else:
             function = name
         return function + self.paren(arguments), ATOM
 
-    # lists of equations
-    def w_List(self, node, brackets=("[", "]")):
+    def write_List(self, node, brackets=("[", "]")):
         if node.elts and all(isinstance(e, ast.Compare) for e in node.elts):
             joiner = ",\\quad " if self.latex else ",  "
             return joiner.join(self.text(e) for e in node.elts), COMPARE
@@ -297,13 +281,13 @@ class Writer:
             return f"\\left{left}{inner}\\right{right}", ATOM
         return left + inner + right, ATOM
 
-    def w_Tuple(self, node):
-        return self.w_List(node, ("(", ")"))
+    def write_Tuple(self, node):
+        return self.write_List(node, ("(", ")"))
 
-    def w_Set(self, node):
-        return self.w_List(node, ("{", "}"))
+    def write_Set(self, node):
+        return self.write_List(node, ("{", "}"))
 
-    def w_ListComp(self, node, brackets=("[", "]")):
+    def write_ListComp(self, node, brackets=("[", "]")):
         joiner = ",\\quad " if self.latex else ",  "
         element = self.text(node.elt)
         conditions = []
@@ -320,12 +304,12 @@ class Writer:
             return f"\\left{left} {element} \\mid {joiner.join(conditions)} \\right{right}", ATOM
         return f"{left}{element} | {', '.join(conditions)}{right}", ATOM
 
-    def w_SetComp(self, node):
-        return self.w_ListComp(node, ("{", "}"))
+    def write_SetComp(self, node):
+        return self.write_ListComp(node, ("{", "}"))
 
-    def w_GeneratorExp(self, node):
+    def write_GeneratorExp(self, node):
         # in a call, like sum(i for i in range(5)): without brackets
-        return self.w_ListComp(node, None)
+        return self.write_ListComp(node, None)
 
     def loop(self, generator):
         """i = 1, …, 4 for range(1, 5), i ∈ {1, 2} for a list"""
@@ -363,30 +347,15 @@ class Writer:
         return numbers[0], numbers[1], numbers[2] or 1
 
 
-def convert(form, expression):
-    """form is latex, unicode, or plain: unicode which vonal's fonts can show"""
-    return write(form, expression)[0]
-
-
-def write(form, expression):
-    """The text, and whether all of it is math, without code"""
-    tree = ast.parse(expression.strip(), mode="eval").body
-    writer = Writer(form == "latex", form == "plain")
-    text = writer.text(tree)
-    return text, not writer.has_code
-
-
-# graph.py uses this file too, with AS_LIBRARY set
-if __name__ == "__main__" and not globals().get("AS_LIBRARY"):
-    form, expression = sys.argv[1:3]
+def write_formula(expression):
     try:
-        if form == "all":
-            written = {f: write(f, expression) for f in ("latex", "unicode", "plain")}
-            result = {f: text for f, (text, _) in written.items()}
-            result["exact"] = written["latex"][1]
-            print(json.dumps(result))
-        else:
-            print(convert(form, expression))
-    except SyntaxError as e:
-        sys.stderr.write(f"{e.msg}\n")
-        sys.exit(1)
+        tree = ast.parse(expression.strip(), mode="eval").body
+    except SyntaxError:
+        return None
+    latex_writer = Writer(latex=True)
+    return {
+        "latex": latex_writer.text(tree),
+        "unicode": Writer(latex=False).text(tree),
+        "unicode_with_digit_scripts": Writer(latex=False, only_digit_scripts=True).text(tree),
+        "is_all_math": latex_writer.is_all_math,
+    }

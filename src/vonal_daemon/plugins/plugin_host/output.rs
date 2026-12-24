@@ -15,9 +15,7 @@ use wasmtime_wasi::{
     p2::{OutputStream, Pollable, StreamError},
 };
 
-/// The most a plugin can write at once
-const WRITE_BUDGET: usize = 64 * 1024;
-/// The lines which are kept
+const MAX_BYTES_OF_WRITE: usize = 64 * 1024;
 const KEPT_LINES: usize = 8;
 
 #[derive(Clone)]
@@ -29,9 +27,8 @@ pub struct GuestOutput {
 
 #[derive(Default)]
 struct OutputState {
-    /// The line which is being written
-    line: Vec<u8>,
-    lines: VecDeque<String>,
+    unfinished_line: Vec<u8>,
+    last_lines: VecDeque<String>,
 }
 
 impl GuestOutput {
@@ -48,9 +45,9 @@ impl GuestOutput {
         let Ok(state) = self.state.lock() else {
             return Vec::new();
         };
-        let unfinished = String::from_utf8_lossy(&state.line).to_string();
+        let unfinished = String::from_utf8_lossy(&state.unfinished_line).to_string();
         state
-            .lines
+            .last_lines
             .iter()
             .cloned()
             .chain(Some(unfinished))
@@ -58,11 +55,10 @@ impl GuestOutput {
             .collect()
     }
 
-    /// Forgets the lines, e.g. before a call, to know what it printed
-    pub fn clear(&self) {
+    pub fn forget_last_lines(&self) {
         if let Ok(mut state) = self.state.lock() {
-            state.lines.clear();
-            state.line.clear();
+            state.last_lines.clear();
+            state.unfinished_line.clear();
         }
     }
 
@@ -72,19 +68,19 @@ impl GuestOutput {
         };
         for byte in bytes {
             if *byte != b'\n' {
-                state.line.push(*byte);
-                // a line without an end isn't kept forever
-                if state.line.len() < WRITE_BUDGET {
+                state.unfinished_line.push(*byte);
+                let is_too_long = state.unfinished_line.len() >= MAX_BYTES_OF_WRITE;
+                if !is_too_long {
                     continue;
                 }
             }
-            let line = String::from_utf8_lossy(&state.line).to_string();
-            state.line.clear();
+            let line = String::from_utf8_lossy(&state.unfinished_line).to_string();
+            state.unfinished_line.clear();
             self.print(&line);
-            if state.lines.len() == KEPT_LINES {
-                state.lines.pop_front();
+            if state.last_lines.len() == KEPT_LINES {
+                state.last_lines.pop_front();
             }
-            state.lines.push_back(line);
+            state.last_lines.push_back(line);
         }
     }
 
@@ -118,7 +114,7 @@ impl StdoutStream for GuestOutput {
 #[async_trait]
 impl OutputStream for GuestOutput {
     fn write(&mut self, bytes: Bytes) -> Result<(), StreamError> {
-        if bytes.len() > WRITE_BUDGET {
+        if bytes.len() > MAX_BYTES_OF_WRITE {
             return Err(StreamError::Trap(wasmtime::format_err!(
                 "it wrote more than it was allowed to"
             )));
@@ -132,7 +128,7 @@ impl OutputStream for GuestOutput {
     }
 
     fn check_write(&mut self) -> Result<usize, StreamError> {
-        Ok(WRITE_BUDGET)
+        Ok(MAX_BYTES_OF_WRITE)
     }
 }
 
@@ -159,7 +155,7 @@ mod tests {
         }
         assert_eq!(output.last_lines().len(), KEPT_LINES);
         assert_eq!(output.last_lines().last().unwrap(), "19");
-        output.clear();
+        output.forget_last_lines();
         assert!(output.last_lines().is_empty());
     }
 

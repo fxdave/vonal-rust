@@ -2,7 +2,7 @@
 //!
 //! egui 0.22 can't take screenshots. So a plugin asks for an image with
 //! `request_image`, and after the frame is drawn, `main.rs` calls
-//! `handle_request`, which draws it again with its own egui context and
+//! `draw_requested_image`, which draws it again with its own egui context and
 //! painter into a framebuffer of the image's size. The window and its
 //! textures aren't touched. The image goes to the clipboard, or back to the
 //! plugin as a preview (`take_preview`).
@@ -13,24 +13,21 @@ use std::sync::Arc;
 
 use super::clipboard::copy_image_to_clipboard;
 
-/// Where an image goes
+/// Around what is drawn, in points
+pub const IMAGE_MARGIN: f32 = 12.0;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ImageTarget {
-    /// copied as a PNG
     Clipboard,
-    /// given back to the plugin, see `take_preview`
+    /// Given back by `take_preview`
     Preview,
 }
 
-/// Something to draw into an image of its own size
 #[derive(Clone)]
 pub struct ImageRequest {
-    /// In pixels
     pub size: [u32; 2],
-    /// Bigger is sharper text and thicker lines
     pub pixels_per_point: f32,
     pub visuals: Visuals,
-    /// `Color32::TRANSPARENT` for a see-through image
     pub background: Color32,
     pub target: ImageTarget,
     pub draw: Arc<dyn Fn(&mut Ui) + Send + Sync>,
@@ -44,14 +41,12 @@ fn preview_id() -> Id {
     Id::new("vonal_image_preview")
 }
 
-/// Asks for an image to be drawn after this frame.
-/// A newer request replaces one that wasn't drawn yet.
+/// Replaces the previous request, if it isn't drawn yet
 pub fn request_image(ctx: &Context, request: ImageRequest) {
     ctx.data_mut(|data| data.insert_temp(request_id(), request));
     ctx.request_repaint();
 }
 
-/// The preview drawn for the last `ImageTarget::Preview` request, once
 pub fn take_preview(ctx: &Context) -> Option<ColorImage> {
     take::<ColorImage>(ctx, preview_id())
 }
@@ -64,9 +59,8 @@ fn take<T: 'static + Clone + Send + Sync>(ctx: &Context, id: Id) -> Option<T> {
     })
 }
 
-/// Draws the image asked for in this frame, if any. Call it after egui
-/// painted the frame, while the GL context is current.
-pub fn handle_request(gl: &Arc<glow::Context>, ctx: &Context) {
+/// Call it after egui painted the frame, while the GL context is current.
+pub fn draw_requested_image(gl: &Arc<glow::Context>, ctx: &Context) {
     let Some(request) = take::<ImageRequest>(ctx, request_id()) else {
         return;
     };
@@ -80,7 +74,6 @@ pub fn handle_request(gl: &Arc<glow::Context>, ctx: &Context) {
     };
     match request.target {
         ImageTarget::Clipboard => match encode_png(&rgba, width, height) {
-            // wl-copy and xclip may take a moment
             Ok(png) => {
                 std::thread::spawn(move || copy_image_to_clipboard(&png));
             }
@@ -95,8 +88,7 @@ pub fn handle_request(gl: &Arc<glow::Context>, ctx: &Context) {
     }
 }
 
-/// Draws the request into a framebuffer. Returns RGBA rows from the top,
-/// not premultiplied.
+/// RGBA rows from the top, not premultiplied
 fn render_rgba(gl: &Arc<glow::Context>, request: &ImageRequest) -> Result<Vec<u8>, String> {
     let [width, height] = request.size;
     if width == 0 || height == 0 {
@@ -116,7 +108,7 @@ fn render_rgba(gl: &Arc<glow::Context>, request: &ImageRequest) -> Result<Vec<u8
         };
         ctx.run(input, |ctx| {
             egui::CentralPanel::default()
-                .frame(egui::Frame::none().fill(background).inner_margin(12.0))
+                .frame(egui::Frame::none().fill(background).inner_margin(IMAGE_MARGIN))
                 .show(ctx, |ui| (request.draw)(ui));
         })
     };
@@ -187,8 +179,8 @@ fn render_rgba(gl: &Arc<glow::Context>, request: &ImageRequest) -> Result<Vec<u8
                 pixels
             })
         };
-        // back to the window
-        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        let framebuffer_of_window = None;
+        gl.bind_framebuffer(glow::FRAMEBUFFER, framebuffer_of_window);
         gl.delete_framebuffer(framebuffer);
         gl.delete_texture(texture);
         gl.disable(glow::SCISSOR_TEST);
@@ -250,21 +242,14 @@ mod tests {
 
     #[test]
     fn flips_rows() {
-        // 1x2: bottom row red, top row blue
-        let pixels = [255, 0, 0, 255, 0, 0, 255, 255];
-        assert_eq!(
-            flip_and_unmultiply(&pixels, 1),
-            vec![0, 0, 255, 255, 255, 0, 0, 255]
-        );
+        let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+        assert_eq!(flip_and_unmultiply(&[red, blue].concat(), 1), [blue, red].concat());
     }
 
     #[test]
     fn unmultiplies_alpha() {
-        // half see-through red, premultiplied
-        assert_eq!(
-            flip_and_unmultiply(&[128, 0, 0, 128], 1),
-            vec![255, 0, 0, 128]
-        );
+        let premultiplied_half_red = [128, 0, 0, 128];
+        assert_eq!(flip_and_unmultiply(&premultiplied_half_red, 1), vec![255, 0, 0, 128]);
         assert_eq!(flip_and_unmultiply(&[9, 9, 9, 0], 1), vec![0, 0, 0, 0]);
     }
 

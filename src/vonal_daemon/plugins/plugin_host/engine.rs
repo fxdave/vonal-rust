@@ -26,7 +26,6 @@ pub struct Runtime {
 
 static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
 
-/// The runtime, made when the first plugin is loaded
 pub fn runtime() -> Result<&'static Runtime, String> {
     RUNTIME
         .get_or_init(|| Runtime::new().map_err(|error| format!("{error:#}")))
@@ -37,7 +36,6 @@ pub fn runtime() -> Result<&'static Runtime, String> {
 impl Runtime {
     fn new() -> wasmtime::Result<Self> {
         let mut config = Config::new();
-        // a call is stopped when the watchdog moves the epoch
         config.epoch_interruption(true);
         let engine = Engine::new(&config)?;
 
@@ -60,10 +58,9 @@ impl Runtime {
         })
     }
 
-    /// The linker for a component. What vonal doesn't offer, e.g.
-    /// `wasi:http` which a JavaScript runtime may import, only fails when
-    /// it's called.
-    pub fn linker(&self, component: &Component) -> wasmtime::Result<Linker<HostState>> {
+    /// What vonal doesn't offer only fails when it's called: e.g. a JavaScript
+    /// runtime may import `wasi:http`, and never use it
+    pub fn linker_for(&self, component: &Component) -> wasmtime::Result<Linker<HostState>> {
         let mut linker = self.linker.clone();
         linker.define_unknown_imports_as_traps(component)?;
         Ok(linker)

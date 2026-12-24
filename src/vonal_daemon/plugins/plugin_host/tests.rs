@@ -1,12 +1,13 @@
-//! Plugins written in the WebAssembly text format, loaded from a temporary
-//! directory: never from the user's config or data directories.
+//! The plugins are written in the WebAssembly text format
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    fs,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use super::*;
 
-/// A new empty directory
-fn temp_dir() -> PathBuf {
+pub fn temp_dir() -> PathBuf {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "vonal-plugin-host-test-{}-{}",
@@ -18,7 +19,6 @@ fn temp_dir() -> PathBuf {
     dir
 }
 
-/// A plugin named `name` with `component` as its file, configured with `config`
 fn plugin(name: &str, component: &str, config: &str) -> (WasmPlugin, Result<ConfigBuilder, ConfigError>) {
     let dir = temp_dir();
     fs::write(dir.join(format!("{name}.wasm")), component).unwrap();
@@ -32,8 +32,7 @@ fn plugin(name: &str, component: &str, config: &str) -> (WasmPlugin, Result<Conf
     (plugin, result)
 }
 
-/// A component which exports the plugin interface. `search` is the body of
-/// the core function, it can call `$row`, `$primary` (with a string at
+/// `search` is the body of the core function, which can call `$row`, `$primary` (with a string at
 /// memory 16, of 2 bytes: "hi") and `$get_or_create`.
 fn component(configure_result: u32, search: &str) -> String {
     format!(
@@ -92,27 +91,24 @@ fn component(configure_result: u32, search: &str) -> String {
     )
 }
 
-/// `configure` gives Ok
 const OK: u32 = 0;
-/// `configure` gives Err("bad")
 const BAD: u32 = 32;
 
-/// Runs a frame of the plugin, gives what it built and the query
 fn search(plugin: &mut WasmPlugin, query: &str) -> (Result<ui::Built, String>, String) {
     let mut result = None;
     egui::__run_test_ui(|ui| {
-        result = Some(plugin.build(ui, query));
+        result = Some(plugin.build_ui(ui, query));
     });
     let query = plugin
-        .data()
-        .filter(|data| data.effects.query_changed)
-        .map_or(query.to_string(), |data| data.query.clone());
+        .host_state()
+        .filter(|state| state.effects.query_changed)
+        .map_or(query.to_string(), |state| state.query.clone());
     (result.unwrap(), query)
 }
 
 fn failure(plugin: &WasmPlugin) -> Option<&str> {
     match &plugin.state {
-        State::Failed(message) => Some(message),
+        State::Failed { reason } => Some(reason),
         _ => None,
     }
 }
@@ -126,9 +122,7 @@ fn builds_its_ui() {
     let (built, query) = search(&mut plugin, "x");
     assert_eq!(built.unwrap().keyboard_rows, 1);
     assert_eq!(query, "hi");
-    // no command: it only exports the plugin interface
     assert_eq!(plugin.command_name(), None);
-    // its data directory and its capabilities' section are made
     assert!(plugin.data_home.join("hello").is_dir());
 }
 
@@ -140,8 +134,7 @@ fn a_loop_is_stopped() {
     let error = built.unwrap_err();
     assert!(error.contains("took longer than 250 ms"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(5));
-    // the plugin can't be called anymore, until the config is saved
-    plugin.fail(error);
+    plugin.stop(error);
     assert!(failure(&plugin).is_some());
     assert!(search(&mut plugin, "x").0.is_err());
     plugin.configure(ConfigBuilder::default()).unwrap();
@@ -157,13 +150,11 @@ fn a_trap_is_an_error() {
 
 #[test]
 fn ui_outside_search_is_an_error() {
-    // configure builds a row, which only search can
     let configure = component(OK, "").replace(
         "(func (export \"configure\") (result i32) (i32.const 0))",
         "(func (export \"configure\") (result i32) (call $row) (i32.const 0))",
     );
     let (plugin, result) = plugin("early", &configure, "");
-    // a broken plugin isn't a config error, the others work on
     assert!(result.is_ok());
     let error = failure(&plugin).unwrap();
     assert!(error.contains("only be built in search"), "{error}");
@@ -193,61 +184,11 @@ fn not_a_component() {
 fn reloads_when_its_file_changes() {
     let (mut plugin, _) = plugin("changing", &component(OK, ""), "");
     assert!(search(&mut plugin, "x").0.is_ok());
-    let path = plugin.source.as_ref().unwrap().path.clone();
-    // another size, so it differs even within the file system's time resolution
+    let path = plugin.loaded_file.as_ref().unwrap().path.clone();
+    // the time may be the same, so the size has to be different
     fs::write(&path, component(OK, "(unreachable) (nop)")).unwrap();
     plugin.configure(ConfigBuilder::default()).unwrap();
     assert!(search(&mut plugin, "x").0.is_err());
-}
-
-#[test]
-fn finds_plugins_in_the_config_dirs() {
-    let home = temp_dir();
-    let etc = temp_dir();
-    let dirs = plugin_dirs_from(
-        None,
-        Some(home.clone().into()),
-        Some(format!("relative:{}", etc.display()).into()),
-    );
-    assert_eq!(
-        dirs,
-        vec![
-            home.join(".config/vonal/plugins"),
-            etc.join("vonal/plugins")
-        ]
-    );
-    for dir in &dirs {
-        fs::create_dir_all(dir).unwrap();
-    }
-    fs::write(dirs[0].join("todo.wasm"), "").unwrap();
-    fs::write(dirs[1].join("todo.wasm"), "").unwrap();
-    fs::write(dirs[1].join("graph.wasm"), "").unwrap();
-    fs::write(dirs[1].join("window.wasm"), "").unwrap();
-    fs::write(dirs[1].join("notes.txt"), "").unwrap();
-    // the user's own wins
-    assert_eq!(find_in(&dirs, "todo"), Some(dirs[0].join("todo.wasm")));
-    assert_eq!(find_in(&dirs, "graph"), Some(dirs[1].join("graph.wasm")));
-    assert_eq!(find_in(&dirs, "nothing"), None);
-    // a setting of vonal can't be a plugin's name
-    assert_eq!(find_in(&dirs, "window"), None);
-    assert_eq!(find_in(&dirs, "../graph"), None);
-    assert_eq!(names_in(&dirs), vec!["graph", "todo"]);
-}
-
-#[test]
-fn xdg_dirs_have_defaults() {
-    let dirs = plugin_dirs_from(Some("/config".into()), Some("/home/u".into()), None);
-    assert_eq!(
-        dirs,
-        vec![
-            PathBuf::from("/config/vonal/plugins"),
-            PathBuf::from("/etc/xdg/vonal/plugins")
-        ]
-    );
-    // a relative or empty $XDG_CONFIG_HOME is ignored
-    let dirs = plugin_dirs_from(Some("".into()), Some("/home/u".into()), Some("".into()));
-    assert_eq!(dirs[0], PathBuf::from("/home/u/.config/vonal/plugins"));
-    assert_eq!(dirs[1], PathBuf::from("/etc/xdg/vonal/plugins"));
 }
 
 #[test]
@@ -261,7 +202,6 @@ fn commands_cannot_shadow_vonals() {
 
 #[test]
 fn completes_with_its_optional_export() {
-    // `complete` gives [("--fast", "go fast")], whatever the arguments
     let completing = component(OK, "")
         .replace(
             "    (func (export \"configure\")",
@@ -282,9 +222,8 @@ fn completes_with_its_optional_export() {
     let (mut completing, result) = plugin("completing", &completing, "");
     assert!(result.is_ok() && failure(&completing).is_none(), "{:?}", failure(&completing));
     let args = ["--f".to_string()];
-    assert_eq!(completing.complete(&args), [("--fast".to_string(), "go fast".to_string())]);
-    // without it, nothing
+    assert_eq!(completing.complete_last_argument(&args, None), [Completion::new("--fast", "go fast")]);
     let (mut plain, _) = plugin("plain", &component(OK, ""), "");
-    assert!(plain.complete(&args).is_empty());
+    assert!(plain.complete_last_argument(&args, None).is_empty());
     assert!(failure(&plain).is_none());
 }
