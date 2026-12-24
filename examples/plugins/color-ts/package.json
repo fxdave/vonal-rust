@@ -1,0 +1,16 @@
+{
+  "name": "vonal-color",
+  "private": true,
+  "description": "A color picker plugin for vonal, in TypeScript",
+  "type": "module",
+  "scripts": {
+    "types": "jco guest-types ../../../wit --world-name vonal-command-plugin -o types",
+    "check": "tsc --noEmit",
+    "build": "npm run types && npm run check && jco componentize src/color.ts --wit ../../../wit --world-name vonal-command-plugin --disable http fetch-event -o color.wasm"
+  },
+  "devDependencies": {
+    "@bytecodealliance/componentize-js": "^0.25.1",
+    "@bytecodealliance/jco": "^1.44.0",
+    "typescript": "^5.9.0"
+  }
+}

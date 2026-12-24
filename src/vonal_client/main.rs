@@ -1,57 +1,36 @@
-use common::socket_path;
-use std::{env, io::Write, os::unix::net::UnixStream, process::ExitCode};
+use std::{env, process::ExitCode};
 
-use crate::common::{CommandParseResult, Commands};
+use common::{find_built_in_command, parse_daemon_commands, ClientCommand, RunsIn};
 
-#[path = "../common.rs"]
+#[allow(dead_code)]
+#[path = "../common/mod.rs"]
 mod common;
+mod completion;
+mod daemon;
+mod plugin_command;
 
 fn main() -> ExitCode {
-    // `args` returns the arguments passed to the program
-    let args: Vec<String> = env::args().collect();
-
-    // First argument is the message to be sent
-    let commands: Commands = match args.as_slice()[1..]
-        .iter()
-        .map(String::as_str)
-        .collect::<CommandParseResult>()
-        .0
-    {
-        Ok(commands) => commands,
-        Err(error) => {
-            eprintln!("vonalc: could not parse arguments: {error:?}");
-            return ExitCode::FAILURE;
-        }
+    let args: Vec<String> = env::args().skip(1).collect();
+    let Some((name, rest)) = args.split_first() else {
+        return run_daemon_commands(&args);
     };
-
-    let socket = socket_path();
-
-    // Connect to socket
-    let mut stream = match UnixStream::connect(&socket) {
-        Ok(stream) => stream,
-        Err(error) => {
-            eprintln!(
-                "vonalc: cannot reach vonal on {}: {error}.\n\
-                 Is the daemon running? Start it first.",
-                socket.display()
-            );
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let command_binary = match bincode::serialize(&commands) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            eprintln!("vonalc: could not encode command: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    // Send message
-    if let Err(error) = stream.write_all(&command_binary) {
-        eprintln!("vonalc: couldn't send message: {error}");
-        return ExitCode::FAILURE;
+    match find_built_in_command(name).map(|command| &command.runs_in) {
+        Some(RunsIn::Client(ClientCommand::PrintCompletionScript)) => completion::print_script(rest),
+        Some(RunsIn::Client(ClientCommand::PrintCompletionCandidates)) => completion::print_candidates(rest),
+        Some(RunsIn::Daemon(_)) => run_daemon_commands(&args),
+        None => plugin_command::run(name, rest),
     }
+}
 
-    ExitCode::SUCCESS
+fn run_daemon_commands(args: &[String]) -> ExitCode {
+    let sent = parse_daemon_commands(args)
+        .map_err(|error| error.to_string())
+        .and_then(|commands| daemon::send(&mut daemon::connect()?, &commands));
+    match sent {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("vonalc: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }

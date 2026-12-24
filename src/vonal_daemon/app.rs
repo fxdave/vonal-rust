@@ -8,8 +8,9 @@ use egui_extras::RetainedImage;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 
 use crate::{
+    common::{Caller, Completion},
     config::{ConfigBuilder, ConfigError, Dimension},
-    plugins::{PluginContext, PluginManager},
+    plugins::{CommandContext, PluginClient, PluginContext, PluginManager, Preparation},
     theme::list::ListState,
     windowing::MonitorError,
     GlutinWindowContext,
@@ -43,7 +44,9 @@ pub struct App {
     pub reset_search_input_cursor: bool,
     prompt_icon: RetainedImage,
     plugin_manager: PluginManager,
-    error: Option<String>,
+    config_error: Option<String>,
+    plugin_error: Option<String>,
+    window_visible: bool,
 }
 
 impl App {
@@ -57,8 +60,10 @@ impl App {
             )
             .unwrap(),
             plugin_manager: PluginManager::new(),
-            error: None,
+            config_error: None,
+            plugin_error: None,
             reset_search_input_cursor: false,
+            window_visible: false,
         }
     }
 }
@@ -86,8 +91,9 @@ impl App {
         let focused_monitor = focused_monitor.ok();
 
         // Set wallpaper
+        let error = self.shown_error();
         let frame = egui::containers::Frame {
-            fill: if self.error.is_some() || monitor_error.is_some() {
+            fill: if error.is_some() || monitor_error.is_some() {
                 Color32::RED
             } else {
                 self.config.background
@@ -153,10 +159,10 @@ impl App {
 
             if let Some(error) = monitor_error.as_ref() {
                 self.render_error_screen(ui, error);
-            } else if let Some(error) = self.error.as_ref() {
+            } else if let Some(error) = error.as_ref() {
                 self.render_error_screen(ui, error);
             } else {
-                self.render_search_screen(ctx, ui, gl_window, preparation.disable_cursor);
+                self.render_search_screen(ctx, ui, gl_window, &preparation);
             }
 
             if let Some(monitor) = focused_monitor.as_ref() {
@@ -203,8 +209,43 @@ impl App {
         });
     }
 
-    pub fn set_error(&mut self, error: Option<String>) {
-        self.error = error;
+    #[must_use = "the plugin may want the window to be shown"]
+    pub fn run_plugin_command(
+        &mut self,
+        name: &str,
+        args: Vec<String>,
+        stdin: Option<String>,
+        client: PluginClient,
+        caller: Caller,
+    ) -> bool {
+        let mut ctx = CommandContext::new(&mut self.query);
+        ctx.caller = caller;
+        self.plugin_manager.run_command(name, args, stdin, client, &mut ctx);
+        ctx.wants_window()
+    }
+
+    pub fn complete_last_word(&mut self, words: &[String], cwd: Option<&str>) -> Vec<Completion> {
+        self.plugin_manager.complete_last_word(words, cwd)
+    }
+
+    pub fn set_window_visible(&mut self, visible: bool) {
+        if self.window_visible && !visible {
+            self.plugin_manager.window_hidden(&mut CommandContext::new(&mut self.query));
+        }
+        self.window_visible = visible;
+    }
+
+    pub fn set_config_error(&mut self, error: Option<String>) {
+        self.config_error = error;
+    }
+
+    /// A plugin which waits for the user, e.g. a menu, can still be answered:
+    /// the error is shown after it.
+    fn shown_error(&self) -> Option<String> {
+        if self.plugin_manager.is_modal() {
+            return None;
+        }
+        self.config_error.clone().or_else(|| self.plugin_error.clone())
     }
 
     pub fn configure(&mut self, mut builder: ConfigBuilder) -> Result<ConfigBuilder, ConfigError> {
@@ -258,35 +299,44 @@ impl App {
         ctx: &egui::Context,
         ui: &mut egui::Ui,
         gl_window: &GlutinWindowContext,
-        disable_cursor: bool,
+        preparation: &Preparation,
     ) {
         ui.horizontal_top(|ui| {
             self.render_mode_indicator_icon(ui);
-            self.render_search_bar(ui, disable_cursor);
+            self.render_search_bar(ui, preparation);
         });
         // Let plugins render their results
         let post_operation = self
             .plugin_manager
             .search(ui, &mut PluginContext::new(&mut self.query, gl_window, ctx));
 
-        self.error = post_operation.error;
+        self.plugin_error = post_operation.error;
     }
 
     fn render_error_screen(&self, ui: &mut egui::Ui, error: &String) {
         ui.add_space(15.);
-        ui.horizontal(|ui| {
-            ui.add_space(15.);
-            ui.label(
-                RichText::new(error)
-                    .color(Color32::WHITE)
-                    .font(FontId::proportional(20.)),
+        egui::Frame::none().inner_margin(egui::Margin::symmetric(15., 0.)).show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(error)
+                        .color(Color32::WHITE)
+                        .font(FontId::proportional(20.)),
+                )
+                .wrap(true),
             );
         });
         ui.add_space(15.);
     }
 
-    fn render_search_bar(&mut self, ui: &mut egui::Ui, disable_cursor: bool) {
-        let disable_cursor = disable_cursor || ListState::get_disable_cursor(ui.ctx());
+    fn render_search_bar(&mut self, ui: &mut egui::Ui, preparation: &Preparation) {
+        let disable_cursor = preparation.disable_cursor || ListState::get_disable_cursor(ui.ctx());
+        if preparation.move_cursor_to_end {
+            self.reset_search_input_cursor = true;
+        }
+        let placeholder = preparation
+            .placeholder
+            .as_ref()
+            .unwrap_or(&self.config.placeholder);
         let TextEditOutput {
             mut state,
             response,
@@ -295,7 +345,8 @@ impl App {
             .interactive(!disable_cursor)
             .id(Id::new(SEARCH_INPUT_ID))
             .frame(false)
-            .hint_text(&self.config.placeholder)
+            .hint_text(placeholder)
+            .password(preparation.mask_query)
             .font(FontSelection::FontId(FontId::proportional(20.)))
             .margin(vec2(0., 15.))
             .desired_width(f32::INFINITY)
@@ -311,9 +362,11 @@ impl App {
             self.reset_search_input_cursor = false;
         }
 
-        ui.memory_mut(|memory| {
-            memory.request_focus(Id::new(SEARCH_INPUT_ID));
-        })
+        if !crate::theme::is_focus_kept(ui.ctx()) {
+            ui.memory_mut(|memory| {
+                memory.request_focus(Id::new(SEARCH_INPUT_ID));
+            })
+        }
     }
 
     fn render_mode_indicator_icon(&mut self, ui: &mut egui::Ui) {
@@ -338,6 +391,23 @@ impl App {
                 window.set_visible(false);
             }
             self.query = String::new();
+        }
+    }
+}
+
+#[cfg(all(test, feature = "plugin_host"))]
+mod tests {
+    use super::*;
+    use crate::plugins::{is_compiled_plugin, is_valid_plugin_name};
+
+    #[test]
+    fn plugins_cant_have_the_name_of_a_setting() {
+        let mut builder = ConfigBuilder::default();
+        builder.set("plugins", Vec::<String>::new());
+        let configured = App::new().configure(builder).unwrap();
+        assert!(configured.names().any(|name| name == "window"));
+        for name in configured.names().filter(|name| !is_compiled_plugin(name)) {
+            assert!(!is_valid_plugin_name(name), "{name} is missing from RESERVED_NAMES");
         }
     }
 }

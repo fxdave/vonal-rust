@@ -3,17 +3,29 @@ use std::error::Error;
 use egui::{Context, Ui};
 
 use crate::{
+    common::{Completion, PluginOutput},
     config::{ConfigBuilder, ConfigError},
-    theme::list::ListState,
     GlutinWindowContext,
 };
+
+mod command;
+mod manager;
+mod registry;
+pub use command::{CommandContext, PluginClient};
+pub use manager::{PluginManager, Preparation};
 
 #[cfg(feature = "launcher_plugin")]
 mod launcher;
 #[cfg(feature = "math_plugin")]
 mod math;
+#[cfg(feature = "menu_plugin")]
+mod menu;
 #[cfg(feature = "pass_plugin")]
 mod pass;
+#[cfg(feature = "plugin_host")]
+mod plugin_host;
+#[cfg(all(test, feature = "plugin_host"))]
+pub use {plugin_host::is_valid_name as is_valid_plugin_name, registry::is_compiled as is_compiled_plugin};
 
 pub enum PluginFlowControl {
     /// check other plugins as well
@@ -29,6 +41,9 @@ pub struct PluginContext<'a> {
     flow: PluginFlowControl,
     pub egui_ctx: &'a Context,
     disable_cursor: bool,
+    placeholder: Option<String>,
+    mask_query: bool,
+    move_cursor_to_end: bool,
     error: Option<String>,
 }
 
@@ -44,6 +59,9 @@ impl<'a> PluginContext<'a> {
             query,
             egui_ctx,
             disable_cursor: false,
+            placeholder: None,
+            mask_query: false,
+            move_cursor_to_end: false,
             error: Default::default(),
         }
     }
@@ -53,6 +71,19 @@ impl<'a> PluginContext<'a> {
     #[allow(dead_code)]
     pub fn disable_cursor(&mut self) {
         self.disable_cursor = true;
+    }
+    /// Shown in the empty search bar instead of the configured placeholder
+    #[allow(dead_code)]
+    pub fn set_placeholder(&mut self, placeholder: String) {
+        self.placeholder = Some(placeholder);
+    }
+    #[allow(dead_code)]
+    pub fn mask_query(&mut self) {
+        self.mask_query = true;
+    }
+    #[allow(dead_code)]
+    pub fn move_cursor_to_end(&mut self) {
+        self.move_cursor_to_end = true;
     }
     pub fn set_error(&mut self, message: String) {
         self.error = Some(message);
@@ -90,112 +121,29 @@ pub trait Plugin {
     }
     fn search(&mut self, ui: &mut Ui, ctx: &mut PluginContext<'_>);
     fn before_search(&mut self, _ctx: &mut PluginContext<'_>) {}
-}
 
-#[derive(Default)]
-pub struct PluginManager {
-    plugins: Vec<Box<dyn Plugin>>,
-    config_plugins: Vec<String>,
-    /// the nth plugin returned PluginFlowControl::break during search
-    flow_broke_at: usize,
-}
-impl PluginManager {
-    pub fn new() -> Self {
-        Self::default()
+    /// The plugin gets `vonalc <name> [args…]`
+    fn command_name(&self) -> Option<&str> {
+        None
     }
-
-    pub fn configure(&mut self, mut builder: ConfigBuilder) -> Result<ConfigBuilder, ConfigError> {
-        let plugins = builder.get_or_create(
-            "plugins",
-            vec![
-                #[cfg(feature = "math_plugin")]
-                "math_plugin".to_string(),
-                #[cfg(feature = "pass_plugin")]
-                "pass_plugin".to_string(),
-                #[cfg(feature = "launcher_plugin")]
-                "launcher_plugin".to_string(),
-            ],
-        )?;
-
-        if self.config_plugins != plugins {
-            self.plugins = Vec::new();
-
-            for plugin in &plugins {
-                match plugin.as_str() {
-                    #[cfg(feature = "math_plugin")]
-                    "math_plugin" => self.plugins.push(Box::new(math::Math::new())),
-                    #[cfg(feature = "pass_plugin")]
-                    "pass_plugin" => self.plugins.push(Box::new(pass::Pass::new())),
-                    #[cfg(feature = "launcher_plugin")]
-                    "launcher_plugin" => self.plugins.push(Box::new(launcher::Launcher::new())),
-                    plugin_name => return Err(ConfigError::BadEntryError {
-                        name: "plugins",
-                        message: Some(format!(
-                            "The specified plugin named \"{plugin_name}\" is unknown or vonal is not compiled with it."
-                        )),
-                    })
-                }
-            }
-
-            self.config_plugins = plugins;
-        }
-
-        for i in &mut self.plugins {
-            builder = i.configure(builder)?
-        }
-
-        Ok(builder)
+    /// `vonalc` waits until the client is answered, or dropped (cancelled).
+    /// `stdin` is `None` until the plugin asks for it with `PluginClient::ask_for_stdin`.
+    fn run_command(
+        &mut self,
+        _args: Vec<String>,
+        _stdin: Option<String>,
+        client: PluginClient,
+        _ctx: &mut CommandContext<'_>,
+    ) {
+        client.reply(PluginOutput::error("vonal: this plugin has no command"));
     }
-
-    pub fn search(&mut self, ui: &mut Ui, ctx: &mut PluginContext<'_>) -> PostOperation {
-        ui.horizontal_top(|ui| {
-            ui.add_space(15.);
-            ui.vertical(|ui| {
-                // don't search when there's nothing to search
-                if ctx.query.is_empty() {
-                    return;
-                }
-
-                for (i, plugin) in &mut self.plugins.iter_mut().enumerate() {
-                    plugin.search(ui, ctx);
-                    if let PluginFlowControl::Break = ctx.flow {
-                        // Clear the list on switching between plugins
-                        if self.flow_broke_at != i {
-                            ListState::clear(ui.ctx());
-                            self.flow_broke_at = i;
-                        }
-                        break;
-                    }
-                }
-
-                ui.add_space(10.);
-            });
-        });
-
-        PostOperation {
-            error: ctx.error.clone(),
-        }
+    /// `cwd` is the directory of the shell
+    fn complete_last_argument(&mut self, _args: &[String], _cwd: Option<&str>) -> Vec<Completion> {
+        Vec::new()
     }
-
-    pub fn before_search(&mut self, ctx: &mut PluginContext<'_>) -> Preparation {
-        for plugin in &mut self.plugins {
-            plugin.before_search(ctx);
-            if let PluginFlowControl::Break = ctx.flow {
-                break;
-            }
-        }
-
-        Preparation {
-            disable_cursor: ctx.disable_cursor,
-        }
+    /// While it's true, only this plugin runs, e.g. while it waits for the user
+    fn is_modal(&self) -> bool {
+        false
     }
-}
-
-pub struct Preparation {
-    /// if you move the focus by arrow keys, you have to hide the cursor.
-    /// otherwise the cursor will be jumping
-    pub disable_cursor: bool,
-}
-pub struct PostOperation {
-    pub error: Option<String>,
+    fn window_hidden(&mut self, _ctx: &mut CommandContext<'_>) {}
 }

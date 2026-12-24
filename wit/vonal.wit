@@ -1,0 +1,445 @@
+/// The interface between vonal and its plugins.
+///
+/// A plugin is a WebAssembly component of the world `vonal-plugin`, or
+/// `vonal-command-plugin` for one with a `vonalc` command: it exports `plugin`
+/// (and `command`) and imports what vonal offers below. It runs in a sandbox: see
+/// docs/plugins.md for what it can reach.
+///
+/// The UI is immediate mode, like egui's: `search` is called in every frame
+/// the window is drawn, and it builds the plugin's part of the window with
+/// the functions of `ui`. What isn't built in a frame isn't shown. The
+/// functions give what the user did with an element in this frame, e.g. a
+/// button gives whether it was clicked, so a plugin keeps its own state and
+/// reacts right where it builds the element.
+package vonal:plugin@0.1.0;
+
+interface types {
+    /// A color, 0-255 for each channel, not premultiplied
+    record color {
+        r: u8,
+        g: u8,
+        b: u8,
+        a: u8,
+    }
+
+    /// A position or a size in points, from the top left
+    record point {
+        x: f32,
+        y: f32,
+    }
+}
+
+/// The plugin's settings: the section of the config file named after the
+/// plugin, e.g. `[todo]` for `todo.wasm`. Only works in `configure`.
+interface config {
+    variant value {
+        boolean(bool),
+        integer(s64),
+        float(f64),
+        text(string),
+        texts(list<string>),
+        /// Any other TOML value, e.g. a table or a list of numbers, as TOML
+        toml(string),
+    }
+
+    /// The setting `key`. When it's missing, `default` is written into the
+    /// config file, so the user sees what can be set, and it's given back.
+    /// An error, which `configure` can return as it is, when the setting has
+    /// another type than `default`. An integer is accepted for a float.
+    get-or-create: func(key: string, default: value) -> result<value, string>;
+
+    /// The setting `key`, without creating it
+    get: func(key: string) -> option<value>;
+}
+
+/// The search bar
+interface query {
+    /// The typed text
+    get: func() -> string;
+
+    /// Changes the typed text
+    set: func(text: string);
+
+    /// The plugins after this one aren't asked in this frame. It happens by
+    /// itself when the plugin builds a row for the keyboard.
+    break-flow: func();
+
+    /// Shown in the empty search bar instead of the configured placeholder,
+    /// while it's set in every frame
+    set-placeholder: func(text: string);
+
+    /// Hides the typed text, e.g. of a password, while it's set in every frame
+    mask: func();
+
+    /// Moves the cursor to the end of the text, e.g. after `set`
+    move-cursor-to-end: func();
+
+    /// Shows an error in place of the plugin's results in this frame, and
+    /// breaks the flow
+    set-error: func(message: string);
+}
+
+/// The plugin's part of the window. Only works in `search`.
+///
+/// It's one list: `row` starts a row which the keyboard can focus (Up,
+/// Down), each button in it is a column (Left, Right), and Enter clicks the
+/// focused one. `passive-row` starts a row which the keyboard skips. Every
+/// element goes into the last started row, until `end-row`. Without a row,
+/// elements are placed under each other.
+interface ui {
+    use types.{color, point};
+
+    /// Starts a row which can be focused with the keyboard
+    row: func();
+
+    /// Starts a row which the keyboard skips, e.g. for text or a canvas
+    passive-row: func();
+
+    /// Ends the row: the next elements are placed under each other
+    end-row: func();
+
+    /// No row is focused until the user presses Down. Call it before the
+    /// first row, e.g. for a page that isn't a list of results.
+    start-unselected: func();
+
+    /// Empty space of `points`, under the last row
+    space: func(points: f32);
+
+    /// A horizontal line, under the last row
+    separator: func();
+
+    /// A section title, like "Applications" over the launcher's results,
+    /// under the last row
+    section-title: func(text: string);
+
+    /// Text in the row
+    label: func(text: string);
+
+    record text-style {
+        /// The font size, 14 by default
+        size: option<f32>,
+        color: option<color>,
+        monospace: bool,
+        strong: bool,
+        /// Breaks the lines at the width of the window
+        wrap: bool,
+    }
+
+    /// Text with a style
+    styled-label: func(text: string, style: text-style);
+
+    /// Dim text in the row, which tells more about its item
+    hint: func(text: string);
+
+    /// An icon at the start of a row, like the launcher's: a name of the
+    /// icon theme, like `folder` or `firefox`, with comma separated
+    /// fallbacks, like `folder-music,folder`. Paths aren't shown. Without
+    /// one, or when it isn't found, its room is left empty, so the rows
+    /// line up.
+    icon: func(names: option<string>);
+
+    /// How an item stands out
+    enum emphasis {
+        normal,
+        /// e.g. the current one, in blue
+        active,
+        /// needs attention, in red
+        urgent,
+    }
+
+    // Buttons. Each one is a column of a keyboard row. They give whether
+    // they were clicked, or Enter was pressed on them, in this frame.
+
+    /// A result, like the launcher's: its title as the main button, in the
+    /// color of `emphasis`, then its description as a hint
+    item: func(title: string, description: string, emphasis: emphasis) -> bool;
+
+    /// A result with a check box before it, e.g. of a list to pick more of
+    check-item: func(title: string, checked: bool, emphasis: emphasis) -> bool;
+
+    /// The main button of a row, without a frame
+    primary-action: func(text: string) -> bool;
+
+    /// Another button of a row
+    secondary-action: func(text: string) -> bool;
+
+    /// The main action of a group, which stands out like a selected choice
+    accent-action: func(text: string) -> bool;
+
+    /// A button of a choice, like a radio button: the selected one stands out
+    choice: func(text: string, selected: bool) -> bool;
+
+    /// The one action a page is for, filled with the accent color
+    filled-action: func(text: string) -> bool;
+
+    // Controls for settings, the same as vonal's own
+
+    /// The name of the setting of a row, before its control, at a fixed width
+    setting-label: func(text: string);
+
+    /// One of a few options, the selected one filled. Gives the newly
+    /// selected option.
+    select: func(options: list<string>, selected: u32) -> option<u32>;
+
+    /// Like `select`, with any number of selected options. Gives the
+    /// clicked one.
+    segmented: func(options: list<string>, selected: list<bool>) -> option<u32>;
+
+    record toggle {
+        name: string,
+        on: bool,
+    }
+
+    /// Check boxes, which are on or off each. Gives the switched one.
+    toggles: func(options: list<toggle>) -> option<u32>;
+
+    record text-input-response {
+        /// The text, after what was typed in this frame
+        text: string,
+        changed: bool,
+        /// Enter was pressed in it
+        submitted: bool,
+        focused: bool,
+    }
+
+    /// A text field. `id` tells the fields apart, `width` 0 fills the row.
+    text-input: func(id: string, text: string, hint: string, width: f32) -> text-input-response;
+
+    /// A picture, made once and shown in every frame
+    resource image {
+        /// From the bytes of a PNG file
+        from-png: static func(png: list<u8>) -> result<image, string>;
+        /// From `width` × `height` pixels, 4 bytes each: red, green, blue, alpha
+        from-rgba: static func(width: u32, height: u32, pixels: list<u8>) -> result<image, string>;
+        /// The size in pixels
+        size: func() -> tuple<u32, u32>;
+    }
+
+    /// Shows an image at `width` × `height` points, 0 for its own size.
+    /// Gives whether it was clicked.
+    show-image: func(image: borrow<image>, width: f32, height: f32) -> bool;
+
+    // A canvas: an area to draw on, which reports the pointer
+
+    /// What the pointer did on a canvas in this frame. Positions are in
+    /// points from the top left of the canvas.
+    record canvas-input {
+        /// The size it got
+        size: point,
+        /// Where the pointer is, when it's over the canvas
+        hover: option<point>,
+        clicked: bool,
+        double-clicked: bool,
+        secondary-clicked: bool,
+        drag-started: bool,
+        dragging: bool,
+        drag-stopped: bool,
+        /// How far it was dragged in this frame
+        drag-delta: point,
+        /// Scrolled while the pointer is over it, in points
+        scroll: point,
+        /// Zoomed (Ctrl+scroll, pinch) while the pointer is over it: 1 is no
+        /// zoom, more than 1 is zooming in
+        zoom: f32,
+    }
+
+    /// Starts a canvas of `width` × `height` points, `width` 0 fills the
+    /// row. `draw` draws on it.
+    canvas: func(width: f32, height: f32) -> canvas-input;
+
+    record stroke {
+        width: f32,
+        color: color,
+    }
+
+    /// Where the position of a text is on the text
+    enum anchor {
+        top-left,
+        top,
+        top-right,
+        left,
+        center,
+        right,
+        bottom-left,
+        bottom,
+        bottom-right,
+    }
+
+    record line-shape {
+        %from: point,
+        to: point,
+        stroke: stroke,
+    }
+
+    record path-shape {
+        points: list<point>,
+        stroke: stroke,
+        /// The last point is connected to the first one
+        closed: bool,
+    }
+
+    record rect-shape {
+        min: point,
+        max: point,
+        rounding: f32,
+        fill: option<color>,
+        stroke: option<stroke>,
+    }
+
+    record circle-shape {
+        center: point,
+        radius: f32,
+        fill: option<color>,
+        stroke: option<stroke>,
+    }
+
+    record text-shape {
+        position: point,
+        anchor: anchor,
+        text: string,
+        size: f32,
+        color: color,
+        monospace: bool,
+    }
+
+    variant shape {
+        line(line-shape),
+        path(path-shape),
+        rect(rect-shape),
+        circle(circle-shape),
+        text(text-shape),
+    }
+
+    /// Draws on the last canvas, in its coordinates. Shapes are cut at its
+    /// edges.
+    draw: func(shapes: list<shape>);
+}
+
+/// What a plugin can do besides its UI
+interface host {
+    /// Copies text to the clipboard
+    copy: func(text: string);
+
+    /// Opens an http, https or mailto URL with the default program
+    open-url: func(url: string) -> result<_, string>;
+
+    /// Hides the window, e.g. after the user picked something
+    hide-window: func();
+
+    /// Shows the window, e.g. from a command of `vonalc`
+    show-window: func();
+
+    /// While it's on, only this plugin runs, also while the search bar is
+    /// empty, e.g. while it waits for the user to finish something
+    set-modal: func(modal: bool);
+
+    /// Draws the window again after `milliseconds`, e.g. for an animation or
+    /// a clock. 0 is the next frame.
+    repaint-after: func(milliseconds: u32);
+
+    /// Starts a program and doesn't wait for it, like a launcher. Only the
+    /// programs the user allowed in the config, see docs/plugins.md.
+    spawn: func(program: string, args: list<string>) -> result<_, string>;
+
+    record process-output {
+        /// The exit code, none when it was stopped by a signal
+        status: option<s32>,
+        stdout: string,
+        stderr: string,
+    }
+
+    /// A program started with `run`
+    resource process {
+        /// Its output, once it has finished. It doesn't wait.
+        poll: func() -> option<process-output>;
+        /// Stops it
+        kill: func();
+    }
+
+    /// Starts a program with `stdin` as its input, and collects its output
+    /// in the background. The window is drawn again when it finishes. Only
+    /// the programs the user allowed in the config. It's stopped when the
+    /// `process` is dropped.
+    run: func(program: string, args: list<string>, stdin: option<string>) -> result<process, string>;
+}
+
+/// The `vonalc <command>` which waits for the plugin's answer
+interface client {
+    record output {
+        stdout: string,
+        stderr: string,
+        /// 0 is success
+        exit-code: u8,
+    }
+
+    /// Whether a `vonalc` waits for an answer, it's gone when it was stopped
+    waiting: func() -> bool;
+
+    /// Answers it: what `vonalc` prints, and its exit code
+    reply: func(output: output);
+
+    /// `vonalc` runs the command again with its stdin read
+    ask-for-stdin: func();
+}
+
+interface plugin {
+    /// Reads the settings with `config`. Called when vonal starts, and
+    /// whenever the config file is saved. An error is shown as a config
+    /// error.
+    configure: func() -> result<_, string>;
+
+    /// Builds the plugin's part of the window, with `query` and `ui`. Called
+    /// in every frame while the search bar isn't empty, unless a plugin
+    /// before this one broke the flow; and always while it's modal.
+    search: func();
+}
+
+/// For plugins with a command: `vonalc <name> [args…]`. It works while the
+/// plugin is in `plugins` of the config.
+interface command {
+    /// The name of the command, usually the plugin's. It can't be one of
+    /// vonal's, like `show`, nor have spaces or start with `-`, and vonal's
+    /// own plugins keep theirs, like `menu`.
+    name: func() -> string;
+
+    /// Runs the command. Answer it with `client.reply`, now or later, e.g.
+    /// when the user picked something. `stdin` is none until the plugin
+    /// asks for it with `client.ask-for-stdin`, then `run` is called again
+    /// with it. A new command cancels the one which is still waiting. The
+    /// query can be read and set, and `host.show-window` shows the window.
+    run: func(args: list<string>, stdin: option<string>);
+
+    /// The window was hidden, e.g. by Escape
+    window-hidden: func();
+}
+
+/// Optional, for a plugin with a command: completes its arguments in a
+/// shell, see `vonalc completions`. A plugin without it still works.
+interface completion {
+    /// The candidates for the last of `args`, which is being typed: each
+    /// one and its description, which can be empty. The shell keeps the
+    /// ones which start with what was typed.
+    complete: func(args: list<string>) -> list<tuple<string, string>>;
+}
+
+/// A plugin
+world vonal-plugin {
+    import config;
+    import query;
+    import ui;
+    import host;
+    export plugin;
+}
+
+/// A plugin with a `vonalc` command
+world vonal-command-plugin {
+    include vonal-plugin;
+    import client;
+    export command;
+}
+
+/// A plugin with a `vonalc` command, which completes its arguments
+world vonal-completing-plugin {
+    include vonal-command-plugin;
+    export completion;
+}

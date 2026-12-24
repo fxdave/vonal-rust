@@ -1,5 +1,4 @@
 use std::error::Error;
-use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::{fs, os::unix::net::UnixListener, sync::mpsc, time::Duration, time::Instant};
@@ -12,13 +11,15 @@ use config::ConfigBuilder;
 use derive_more::{Display, Error};
 use egui_glow::glow::{self};
 use egui_glow::painter::Context;
+use plugins::PluginClient;
 use windowing::GlutinWindowContext;
 use winit::event::{Event, StartCause, WindowEvent};
 use winit::event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopWindowTarget};
 use winit::platform::run_return::EventLoopExtRunReturn;
 
 mod app;
-#[path = "../common.rs"]
+#[allow(dead_code)]
+#[path = "../common/mod.rs"]
 mod common;
 mod config;
 mod plugins;
@@ -41,8 +42,10 @@ fn main() {
     });
 
     // start listening for config file changes
-    let config_builder = app.configure(ConfigBuilder::new_safe()).unwrap();
-    config_builder.save().unwrap();
+    match app.configure(ConfigBuilder::new_safe()) {
+        Ok(config_builder) => config_builder.save().unwrap(),
+        Err(error) => app.set_config_error(Some(describe_config_error(error))),
+    }
     thread::spawn(move || {
         if let Err(error) = start_config_watcher(&tx) {
             tx.send(UserEvent::Quit).unwrap();
@@ -92,19 +95,9 @@ fn start_socket(tx: &mpsc::Sender<UserEvent>) -> Result<(), Box<dyn Error>> {
             eprintln!("Failed to set a read timeout: {error}");
         }
 
-        // Read the whole message. A single read can return a partial one,
-        // which then fails to decode.
-        let mut buffer = Vec::new();
-        if let Err(error) = stream.read_to_end(&mut buffer) {
-            eprintln!("Failed to read from a client: {error}");
-            continue;
-        }
-
-        match bincode::deserialize(&buffer) {
-            Ok(commands) => tx.send(UserEvent::CliCommands(commands))?,
-            Err(error) => {
-                eprintln!("Failed to decode a command ({} bytes): {error}", buffer.len());
-            }
+        match bincode::deserialize_from(&mut stream) {
+            Ok(commands) => tx.send(UserEvent::CliCommands(commands, stream))?,
+            Err(error) => eprintln!("Failed to read a command: {error}"),
         }
     }
 
@@ -125,6 +118,7 @@ fn start_gui(mut app: app::App, rx: mpsc::Receiver<UserEvent>) {
     let (mut gl_window, gl) = windowing::create_display(&event_loop);
     let gl = std::sync::Arc::new(gl);
     let mut egui_glow = egui_glow::EguiGlow::new(&event_loop, gl.clone(), None);
+    egui_glow.egui_ctx.set_fonts(theme::fonts());
 
     // Background work, like a plugin's command, asks egui for a repaint when it's done.
     // That has to wake the event loop, otherwise the result only shows on the next input.
@@ -208,8 +202,8 @@ fn handle_platform_event(
         Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
             gl_window.window().request_redraw();
         }
-        Event::UserEvent(UserEvent::CliCommands(commands)) => {
-            parse_cli(commands.0, event_loop, gl_window, app);
+        Event::UserEvent(UserEvent::CliCommands(commands, client)) => {
+            parse_cli(commands.0, client, event_loop, gl_window, app);
         }
         Event::UserEvent(UserEvent::Repaint) => {
             if gl_window.can_draw() {
@@ -226,19 +220,9 @@ fn handle_platform_event(
                 match result {
                     Ok(_) => {
                         println!("Config has reloaded");
-                        app.set_error(None);
+                        app.set_config_error(None);
                     }
-                    Err(ConfigError::BadEntryError {
-                        message: Some(message),
-                        ..
-                    }) => app.set_error(Some(message)),
-                    Err(ConfigError::BadEntryError {
-                        name,
-                        message: None,
-                    }) => app.set_error(Some(format!("Wrong config file entry at {name}."))),
-                    Err(ConfigError::ParseError) => {
-                        app.set_error(Some("Config syntax error".to_string()))
-                    }
+                    Err(error) => app.set_config_error(Some(describe_config_error(error))),
                 }
                 gl_window.window().request_redraw();
             }
@@ -246,25 +230,60 @@ fn handle_platform_event(
         },
         _ => {}
     }
+
+    app.set_window_visible(gl_window.should_be_visible());
+}
+
+fn describe_config_error(error: ConfigError) -> String {
+    match error {
+        ConfigError::BadEntryError {
+            message: Some(message),
+            ..
+        } => message,
+        ConfigError::BadEntryError {
+            name,
+            message: None,
+        } => format!("Wrong config file entry at {name}."),
+        ConfigError::ParseError => "Config syntax error".to_string(),
+    }
 }
 
 fn parse_cli(
     commands: Vec<Command>,
+    client: UnixStream,
     event_loop: &EventLoopWindowTarget<UserEvent>,
     gl_window: &mut GlutinWindowContext,
     app: &mut app::App,
 ) {
-    for command in &commands {
+    let mut unanswered_client = Some(client);
+    for command in commands {
         match command {
             Command::Show => bring_window(event_loop, gl_window),
             Command::Hide => hide_window(gl_window),
             Command::Toggle => toggle_window(event_loop, gl_window),
             Command::SetQuery { query } => {
-                app.query = query.into();
+                app.query = query;
                 app.reset_search_input_cursor = true;
                 gl_window.window().request_redraw();
             }
             Command::Restart => restart(),
+            Command::CompleteLastWord { words, cwd } => {
+                if let Some(client) = unanswered_client.take() {
+                    let candidates = app.complete_last_word(&words, cwd.as_deref());
+                    PluginClient::new(client).reply_with_completions(candidates);
+                }
+            }
+            Command::Plugin { name, args, stdin, caller } => {
+                let Some(client) = unanswered_client.take() else {
+                    continue;
+                };
+                let wants_window = app.run_plugin_command(&name, args, stdin, PluginClient::new(client), caller);
+                if wants_window {
+                    bring_window(event_loop, gl_window);
+                    gl_window.window().focus_window();
+                }
+                gl_window.window().request_redraw();
+            }
         }
     }
 }
@@ -368,6 +387,8 @@ fn redraw(
     // draw things behind egui here
     egui_glow.paint(gl_window.window());
     // draw things on top of egui here
+
+    utils::screenshot::draw_requested_image(&gl, &egui_glow.egui_ctx);
     if let Err(error) = gl_window.swap_buffers() {
         eprintln!("Failed to present a frame: {error}");
     }
@@ -390,6 +411,6 @@ enum UserEvent {
     Quit,
     /// egui asked for a repaint from outside a frame
     Repaint,
-    CliCommands(Commands),
+    CliCommands(Commands, UnixStream),
     ConfigEvent(ConfigEvent),
 }

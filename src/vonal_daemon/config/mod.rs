@@ -14,7 +14,7 @@ pub fn get_config_file_path() -> PathBuf {
     home.join(config_file)
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct ConfigBuilder {
     config: Table,
 }
@@ -63,6 +63,11 @@ impl ConfigBuilder {
         self.config.insert(name.to_string(), value.to_config());
     }
 
+    #[cfg(all(test, feature = "plugin_host"))]
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.config.keys()
+    }
+
     pub fn remove<T: FromConfig>(&mut self, name: &str) -> Option<T> {
         self.config
             .remove(name)
@@ -71,7 +76,7 @@ impl ConfigBuilder {
 
     pub fn group(
         &mut self,
-        name: &'static str,
+        name: &str,
         build: impl FnOnce(&mut ConfigBuilder) -> Result<(), ConfigError>,
     ) -> Result<(), ConfigError> {
         let config = self
@@ -165,7 +170,9 @@ macro_rules! impl_for_floats {
         $(
             impl FromConfig for $int_type {
                 fn from_config(raw: &Value) -> Option<Self> {
-                    Some(raw.as_float()? as $int_type)
+                    // accept integers too, like `10` instead of `10.0`
+                    let value = raw.as_float().or_else(|| raw.as_integer().map(|i| i as f64))?;
+                    Some(value as $int_type)
                 }
             }
             impl ToConfig for $int_type {
